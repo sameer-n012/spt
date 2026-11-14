@@ -14,7 +14,6 @@ pub enum Op {
 }
 
 impl Op {
-
     // higher is better
     fn precedence(self) -> u8 {
         match self {
@@ -35,7 +34,7 @@ impl Op {
         }
     }
 
-     // - is only an operator as a token by itself
+    // - is only an operator as a token by itself
     fn from_symbol(ch: char) -> Option<Op> {
         match ch {
             '>' => Some(Op::Pipe),

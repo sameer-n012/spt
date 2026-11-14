@@ -1,9 +1,10 @@
-use crate::client::cli::eval::eval;
+use crate::client::cli::eval::{command_flags, eval};
 use crate::client::cli::parser::{parse, tokenize, verify_flags, ParseError};
+use crate::client::core::playback_manager::PlaybackManager;
 use crate::client::local_api_proxy::ApiProxy;
 use log::debug;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 // use crate::core::playlist_manager::PlaylistManager;
 // use crate::core::queue_manager::QueueManager;
 // use crate::core::search_manager::SearchManager;
@@ -179,41 +180,29 @@ use std::collections::{HashMap, HashSet};
 //     }
 // }
 
-async fn run(
-    api_proxy: &mut ApiProxy,
-    input: String,
-    flags: HashMap<String, Vec<String>>,
-) -> Result<Option<String>, ParseError> {
-    let command_list: HashSet<String> = HashSet::from_iter(flags.keys().map(|s| s.to_string()));
+// parses and runs one line
+async fn run(api_proxy: &mut ApiProxy, input: String) -> Result<String, String> {
+    let flags = command_flags();
+    let command_list: HashSet<String> = flags.keys().cloned().collect();
 
     debug!("Received command {}", input);
 
-    let tokens = tokenize(&input)?;
-    let expr = parse(&tokens, &command_list)?;
-    verify_flags(&expr, &flags)?;
+    let parse_error = |e: ParseError| format!("Error: {}", e);
+    let tokens = tokenize(&input).map_err(parse_error)?;
+    let expr = parse(&tokens, &command_list).map_err(parse_error)?;
+    verify_flags(&expr, &flags).map_err(parse_error)?;
 
     debug!("Tokenized and parsed {:?}", expr);
 
-    return Ok(eval(api_proxy, &expr).await);
+    let mut playback_manager = PlaybackManager::new(api_proxy);
+    return eval(&mut playback_manager, &expr).await;
 }
 
 pub async fn run_cli(api_proxy: &mut ApiProxy, args: Vec<String>) {
-    let mut flags = HashMap::new();
-    flags.insert("play".to_string(), vec![]);
-    flags.insert("pause".to_string(), vec![]);
-    flags.insert("next".to_string(), vec![]);
-    flags.insert("previous".to_string(), vec![]);
-    flags.insert("volume".to_string(), vec![]);
-    flags.insert("device".to_string(), vec![]);
-    flags.insert("devices".to_string(), vec!["-h".to_string()]);
-    flags.insert("now".to_string(), vec!["-h".to_string()]);
-    flags.insert("queue".to_string(), vec!["-h".to_string()]);
-    flags.insert("recent".to_string(), vec!["-h".to_string()]);
-
     let input = args[1..].join(" ");
-    match run(api_proxy, input, flags).await {
-        Ok(Some(output)) => println!("{}", output),
-        Ok(None) => {}
-        Err(e) => eprintln!("Error: {}", e),
+    match run(api_proxy, input).await {
+        Ok(output) if output.is_empty() => {}
+        Ok(output) => println!("{}", output),
+        Err(e) => eprintln!("{}", e),
     }
 }

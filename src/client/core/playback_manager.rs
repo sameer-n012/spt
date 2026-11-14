@@ -1,10 +1,12 @@
-use crate::client::cli::formatter;
+use crate::client::cli::eval::PlayerApi;
+use crate::client::core::items::Item;
 use crate::client::local_api_proxy::ApiProxy;
 use crate::util::errors::ApiError;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-// player commands: spotify's 404/403 usually mean no active device / command not allowed now
+// player commands
+// spotify's 404/403 usually mean no active device / command not allowed now
 fn player_error(err: &ApiError) -> String {
     match err {
         ApiError::ResponseError404 => {
@@ -19,52 +21,20 @@ fn player_error(err: &ApiError) -> String {
     }
 }
 
+fn item_from(json: &Value) -> Option<Item> {
+    return json["uri"]
+        .as_str()
+        .map(|uri| Item::new(uri, Some(json.clone())));
+}
+
 #[derive(Debug)]
 pub struct PlaybackManager<'a> {
-    device_list: HashMap<String, String>, // Maps device names to IDs
     api_manager: &'a mut ApiProxy,
 }
 
 impl<'a> PlaybackManager<'a> {
     pub fn new(api_manager: &'a mut ApiProxy) -> Self {
-        return PlaybackManager {
-            device_list: HashMap::new(),
-            api_manager,
-        };
-    }
-
-    pub async fn now(&self, human_readable: bool) -> Option<String> {
-        let res = self
-            .api_manager
-            .get("api/spt-fwd/me/player/currently-playing", None)
-            .await;
-
-        if res.is_ok() {
-            let (status, json) = res.unwrap();
-            if status.as_u16() == 200 {
-                if human_readable {
-                    if !json["item"].is_null() {
-                        return Some(formatter::print_track_episode_pretty(&json["item"], 0));
-                    } else {
-                        return Some("No track currently playing.".to_string());
-                    }
-                } else {
-                    return Some(formatter::print_track_episode(&json["item"], 0));
-                }
-            } else if status.as_u16() == 204 {
-                return Some("No track currently playing.".to_string());
-            } else if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Some("User not authorized".to_string());
-            } else if status.as_u16() == 429 {
-                return Some("Rate limit exceeded".to_string());
-            } else {
-                return Some(format!("Error: {}", status));
-            }
-        } else if res.is_err() {
-            return Some(format!("Error: {}", res.unwrap_err()));
-        }
-
-        return Some("Unknown error.".to_string());
+        return PlaybackManager { api_manager };
     }
 
     pub async fn play(&self) -> Option<String> {
@@ -269,274 +239,125 @@ impl<'a> PlaybackManager<'a> {
         return Some("Unknown error.".to_string());
     }
 
-    pub async fn device(&mut self, name: &str) -> Option<String> {
-        let mut device_id = self.device_list.get(name).cloned();
-        if device_id.is_none() {
-            self.devices(false).await;
-            device_id = self.device_list.get(name).cloned();
-            if device_id.is_none() {
-                return Some(format!("Device '{}' not found.", name));
-            }
-        }
-
-        let device_id = device_id.unwrap();
-
-        let res = self
+    async fn get_json(
+        &self,
+        endpoint: &str,
+        params: Option<HashMap<String, String>>,
+    ) -> Result<Value, String> {
+        return self
             .api_manager
-            .put(
-                "api/spt-fwd/me/player",
-                Some(json!({"device_ids": [device_id.to_string()]})),
-                None,
-            )
-            .await;
+            .get(endpoint, params)
+            .await
+            .map(|(_, json)| json)
+            .map_err(|e| player_error(&e));
+    }
+}
 
-        if res.is_ok() {
-            let (status, _) = res.unwrap();
-            if status.as_u16() == 200 || status.as_u16() == 204 {
-                return Some(format!("Changing playback device to {}", name));
-            } else if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Some("User not authorized".to_string());
-            } else if status.as_u16() == 429 {
-                return Some("Rate limit exceeded".to_string());
-            } else {
-                return Some(format!("Error: {}", status));
-            }
-        } else if let Err(err) = &res {
-            return Some(player_error(err));
-        }
-
-        return Some("Unknown error.".to_string());
+impl PlayerApi for PlaybackManager<'_> {
+    async fn now(&mut self) -> Result<Vec<Item>, String> {
+        let params = HashMap::from([("additional_types".to_string(), "track,episode".to_string())]);
+        let json = self
+            .get_json("api/spt-fwd/me/player/currently-playing", Some(params))
+            .await?;
+        return Ok(item_from(&json["item"]).into_iter().collect());
     }
 
-    pub async fn devices(&mut self, human_readable: bool) -> Option<String> {
-        let res = self
-            .api_manager
-            .get("api/spt-fwd/me/player/devices", None)
-            .await;
-
-        if res.is_ok() {
-            let (status, json) = res.unwrap();
-            if status.as_u16() == 200 {
-                self.device_list.clear(); // Clear previous device list
-
-                let mut devices_list = String::new();
-                if human_readable {
-                    devices_list.push_str("Available Devices:\n");
-                    devices_list
-                        .push_str(&formatter::print_device_list_pretty(&json["devices"], 1));
-                } else {
-                    devices_list.push_str(&formatter::print_device_list(&json["devices"], 1));
-                }
-
-                if let Some(devices) = json["devices"].as_array() {
-                    for device in devices {
-                        if let (Some(name), Some(id)) =
-                            (device["name"].as_str(), device["id"].as_str())
-                        {
-                            //     if human_readable {
-                            //         devices_list.push_str(&format!("\t{} ({})\n", name, id));
-                            //     } else {
-                            //         devices_list.push_str(&format!("{}\n", id));
-                            //     }
-                            self.device_list.insert(name.to_string(), id.to_string());
-                        }
-                    }
-                }
-
-                return Some(devices_list);
-            } else if status.as_u16() == 204 {
-                return Some("No devices found.".to_string());
-            } else if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Some("User not authorized".to_string());
-            } else if status.as_u16() == 429 {
-                return Some("Rate limit exceeded".to_string());
-            }
-        } else if res.is_err() {
-            return Some(format!("Error: {}", res.unwrap_err()));
-        }
-
-        return Some("Unknown error.".to_string());
+    async fn recent(&mut self, n: u8) -> Result<Vec<Item>, String> {
+        let params = HashMap::from([("limit".to_string(), n.to_string())]);
+        let json = self
+            .get_json("api/spt-fwd/me/player/recently-played", Some(params))
+            .await?;
+        return Ok(json["items"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            .filter_map(|item| item_from(&item["track"]))
+            .collect());
     }
 
-    pub async fn queue(&mut self, human_readable: bool) -> Option<String> {
-        let res = self
-            .api_manager
-            .get("api/spt-fwd/me/player/queue", None)
-            .await;
-
-        if res.is_ok() {
-            let (status, json) = res.unwrap();
-            if status.as_u16() == 200 {
-                let mut q_list = String::new();
-
-                if human_readable {
-                    q_list.push_str("Now Playing:\n");
-                    if !json["currently_playing"].is_null() {
-                        // q_list.push_str(&format!(
-                        //     "\t{} - {} by {}\n",
-                        //     json["currently_playing"]["name"],
-                        //     json["currently_playing"]["album"]["name"],
-                        //     json["currently_playing"]["artists"][0]["name"]
-                        // ));
-                        q_list.push_str(&formatter::print_track_episode_pretty(
-                            &json["currently_playing"],
-                            1,
-                        ))
-                    } else {
-                        q_list.push_str("\tNone");
-                    }
-                    q_list.push_str("\nQueue:\n");
-                    q_list.push_str(&formatter::print_item_list_pretty(&json["queue"], 1));
-                    // for item in json["queue"].as_array().unwrap_or(&vec![]) {
-                    //     q_list.push_str(&format!(
-                    //         "\t{} - {} by {}\n",
-                    //         item["name"], item["album"]["name"], item["artists"][0]["name"]
-                    //     ));
-
-                    // }
-                    if json["queue"].as_array().unwrap_or(&vec![]).is_empty() {
-                        q_list.push_str("\tNone\n");
-                    }
-                } else {
-                    if !json["currently_playing"].is_null() {
-                        // q_list.push_str(&format!("{}\n", json["currently_playing"]["uri"]));
-                        q_list.push_str(&formatter::print_track_episode(
-                            &json["currently_playing"],
-                            1,
-                        ));
-                        q_list.push('\n');
-                    }
-                    q_list.push_str(&formatter::print_item_list(&json["queue"], 1));
-                    // for item in json["queue"].as_array().unwrap_or(&vec![]) {
-                    //     q_list.push_str(&format!("{}\n", item["uri"]));
-                    // }
-                }
-
-                return Some(q_list);
-            } else if status.as_u16() == 204 {
-                return Some("No queue found.".to_string());
-            } else if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Some("User not authorized".to_string());
-            } else if status.as_u16() == 429 {
-                return Some("Rate limit exceeded".to_string());
-            }
-        } else if res.is_err() {
-            return Some(format!("Error: {}", res.unwrap_err()));
-        }
-
-        return Some("Unknown error.".to_string());
+    async fn queue(&mut self) -> Result<Vec<Item>, String> {
+        let json = self.get_json("api/spt-fwd/me/player/queue", None).await?;
+        return Ok(json["queue"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            .filter_map(item_from)
+            .collect());
     }
 
-    pub async fn queue_add(&mut self, uris: Vec<String>) -> Option<String> {
-        let n = uris.len();
-        let mut results = Vec::with_capacity(n);
+    async fn devices(&mut self) -> Result<Vec<Item>, String> {
+        let json = self.get_json("api/spt-fwd/me/player/devices", None).await?;
+        return Ok(json["devices"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            .filter_map(|d| {
+                d["id"]
+                    .as_str()
+                    .map(|id| Item::new(&format!("device:{}", id), Some(d.clone())))
+            })
+            .collect());
+    }
 
-        for uri in &uris {
+    async fn queue_add(&mut self, uris: &[String]) -> Result<String, String> {
+        for (i, uri) in uris.iter().enumerate() {
             let params = HashMap::from([("uri".to_string(), uri.clone())]);
-            let res = self
+            if let Err(e) = self
                 .api_manager
                 .post("api/spt-fwd/me/player/queue", None, Some(params))
-                .await;
-            results.push(res);
+                .await
+            {
+                return Err(format!(
+                    "{} (queued {} of {})",
+                    player_error(&e),
+                    i,
+                    uris.len()
+                ));
+            }
         }
-
-        let mut output = Vec::new();
-
-        let all_failed = results
-            .iter()
-            .filter(|res| match res {
-                Ok((status, _)) => match status.as_u16() {
-                    200 => false,
-                    204 => false,
-                    401 | 403 => {
-                        output.push("User not authorized".to_string());
-                        true
-                    }
-                    429 => {
-                        output.push("Rate limit exceeded".to_string());
-                        true
-                    }
-                    _ => {
-                        output.push(format!("Error: {}", status));
-                        true
-                    }
-                },
-                Err(err) => {
-                    output.push(player_error(err));
-                    true
-                }
-            })
-            .count();
-
-        output.insert(
-            0,
-            format!(
-                "Added {} track{} to queue.",
-                n - all_failed,
-                if n - all_failed != 1 { "s" } else { "" }
-            ),
-        );
-
-        return Some(output.join("\n"));
+        return Ok(format!(
+            "Added {} item{} to queue.",
+            uris.len(),
+            if uris.len() != 1 { "s" } else { "" }
+        ));
     }
 
-    pub async fn recent(&mut self, n: u8, human_readable: bool) -> Option<String> {
-        let params = HashMap::from([("limit".to_string(), n.to_string())]);
+    async fn transfer(&mut self, device_id: &str, name: &str) -> Result<String, String> {
+        self.api_manager
+            .put(
+                "api/spt-fwd/me/player",
+                Some(json!({"device_ids": [device_id]})),
+                None,
+            )
+            .await
+            .map_err(|e| player_error(&e))?;
+        return Ok(format!("Changing playback device to {}", name));
+    }
 
-        let res = self
-            .api_manager
-            .get("api/spt-fwd/me/player/recently-played", Some(params))
-            .await;
-
-        if res.is_ok() {
-            let (status, json) = res.unwrap();
-            if status.as_u16() == 200 {
-                let mut q_list = String::new();
-
-                // recently-played wraps each track as {track, played_at}
-                let tracks = Value::Array(
-                    json["items"]
-                        .as_array()
-                        .unwrap_or(&vec![])
-                        .iter()
-                        .map(|item| item["track"].clone())
-                        .collect(),
-                );
-
-                if human_readable {
-                    q_list.push_str("Recently Played:\n");
-                    // for item in json["items"].as_array().unwrap_or(&vec![]) {
-                    //     q_list.push_str(&format!(
-                    //         "\t{} - {} by {}\n",
-                    //         item["track"]["name"],
-                    //         item["track"]["album"]["name"],
-                    //         item["track"]["artists"][0]["name"]
-                    //     ));
-                    // }
-                    // if json["items"].as_array().unwrap_or(&vec![]).len() == 0 {
-                    //     q_list.push_str("\tNone\n");
-                    // }
-                    q_list.push_str(&formatter::print_item_list_pretty(&tracks, 1));
+    async fn action(&mut self, name: &str, args: &[String]) -> Option<String> {
+        let count = |default: u8| {
+            args.first()
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(default)
+        };
+        match name {
+            "play" => self.play().await,
+            "pause" => self.pause().await,
+            "next" => self.next(count(1)).await,
+            "previous" => self.previous(count(1)).await,
+            "volume" => {
+                if args.is_empty() {
+                    self.get_volume().await
                 } else {
-                    // for item in json["items"].as_array().unwrap_or(&vec![]) {
-                    //     q_list.push_str(&format!("{}\n", item["track"]["uri"]));
-                    // }
-                    q_list.push_str(&formatter::print_item_list(&tracks, 1));
+                    let level = args.first().and_then(|s| s.parse::<u8>().ok());
+                    match level {
+                        Some(level) if level <= 100 => self.set_volume(level).await,
+                        _ => Some("Volume level must be between 0 and 100".to_string()),
+                    }
                 }
-
-                return Some(q_list);
-            } else if status.as_u16() == 204 {
-                return Some("No recent tracks found.".to_string());
-            } else if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Some("User not authorized".to_string());
-            } else if status.as_u16() == 429 {
-                return Some("Rate limit exceeded".to_string());
             }
-        } else if res.is_err() {
-            return Some(format!("Error: {}", res.unwrap_err()));
+            _ => Some(format!("Error: unknown command `{}`", name)),
         }
-
-        return Some("Unknown error.".to_string());
     }
 }
 
@@ -552,5 +373,12 @@ mod tests {
             player_error(&ApiError::ResponseError429),
             format!("Error: {}", ApiError::ResponseError429)
         );
+    }
+
+    #[test]
+    fn items_from_json() {
+        let track = json!({"uri": "spotify:track:t", "name": "T"});
+        assert_eq!(item_from(&track).unwrap().id, "spotify:track:t");
+        assert!(item_from(&Value::Null).is_none());
     }
 }
