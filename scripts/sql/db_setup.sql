@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS playlists (
     public BOOLEAN NOT NULL DEFAULT TRUE,
     collaborative BOOLEAN NOT NULL DEFAULT FALSE,
     snapshot_id TEXT NOT NULL,
+    items_snapshot_id TEXT, -- snapshot of the rows in playlist_items, NULL = no copy
     FOREIGN KEY (user_id) REFERENCES users (user_id)
 );
 
@@ -81,17 +82,28 @@ CREATE TABLE IF NOT EXISTS episodes (
     FOREIGN KEY (show_uri) REFERENCES shows (uri)
 );
 
-CREATE TABLE IF NOT EXISTS playlist_contents (
+-- DB copy of a playlist's items, in order (position 0..n-1). The same item can be in a
+-- playlist more than once, so the key is the position, not the item.
+-- item_uri is a track or episode uri (no foreign key: either table).
+-- playlists.items_snapshot_id tells which spotify snapshot these rows show.
+CREATE TABLE IF NOT EXISTS playlist_items (
     playlist_uri TEXT NOT NULL,
-    item_uri TEXT,
-    episode_uri TEXT,
     position INTEGER NOT NULL,
-    added_at TEXT, -- date in YYYY-MM-DD format
-    added_by TEXT, -- user id, not necessarily in db
-    PRIMARY KEY (playlist_uri, item_uri, episode_uri),
-    FOREIGN KEY (playlist_uri) REFERENCES playlists (uri),
-    FOREIGN KEY (item_uri) REFERENCES tracks (uri),
-    FOREIGN KEY (episode_uri) REFERENCES episodes (uri)
+    item_uri TEXT NOT NULL,
+    added_at TEXT, -- spotify timestamp, e.g. 2026-11-22T08:00:00Z
+    PRIMARY KEY (playlist_uri, position),
+    FOREIGN KEY (playlist_uri) REFERENCES playlists (uri)
+);
+
+-- Playlist changes made with --local, in order. pushed_at is NULL until the change is pushed
+-- to spotify. op is create/add/remove/dedupe/delete, payload is JSON.
+CREATE TABLE IF NOT EXISTS playlist_transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    playlist_uri TEXT NOT NULL,
+    op TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL, -- unix seconds
+    pushed_at INTEGER -- unix seconds
 );
 
 -- Per-user play/skip/replay counters for tracks. Table name matches what

@@ -15,9 +15,11 @@ pub enum ApiError {
     InternalServerError, // Error occurred on the api server
 
     ResponseError204, // Error returned in the response
+    ResponseError400, // Error returned in the response
     ResponseError401, // Error returned in the response
     ResponseError403, // Error returned in the response
     ResponseError404, // Error returned in the response
+    ResponseError409, // Error returned in the response
     ResponseError429, // Error returned in the response
     ResponseError500, // Error returned in the response
     ResponseError502, // Error returned in the response
@@ -34,9 +36,11 @@ impl Display for ApiError {
 pub fn return_response_error(sc: StatusCode) -> ApiError {
     match sc {
         StatusCode::NO_CONTENT => ApiError::ResponseError204,
+        StatusCode::BAD_REQUEST => ApiError::ResponseError400,
         StatusCode::UNAUTHORIZED => ApiError::ResponseError401,
         StatusCode::FORBIDDEN => ApiError::ResponseError403,
         StatusCode::NOT_FOUND => ApiError::ResponseError404,
+        StatusCode::CONFLICT => ApiError::ResponseError409,
         StatusCode::TOO_MANY_REQUESTS => ApiError::ResponseError429,
         StatusCode::INTERNAL_SERVER_ERROR => ApiError::ResponseError500,
         StatusCode::BAD_GATEWAY => ApiError::ResponseError502,
@@ -49,9 +53,11 @@ pub fn return_response_error(sc: StatusCode) -> ApiError {
 pub fn return_response_code(ae: ApiError) -> StatusCode {
     match ae {
         ApiError::ResponseError204 => StatusCode::NO_CONTENT,
+        ApiError::ResponseError400 => StatusCode::BAD_REQUEST,
         ApiError::ResponseError401 => StatusCode::UNAUTHORIZED,
         ApiError::ResponseError403 => StatusCode::FORBIDDEN,
         ApiError::ResponseError404 => StatusCode::NOT_FOUND,
+        ApiError::ResponseError409 => StatusCode::CONFLICT,
         ApiError::ResponseError429 => StatusCode::TOO_MANY_REQUESTS,
         ApiError::ResponseError500 => StatusCode::INTERNAL_SERVER_ERROR,
         ApiError::ResponseError502 => StatusCode::BAD_GATEWAY,
@@ -74,9 +80,11 @@ pub fn return_error_message(e: &ApiError) -> String {
         ApiError::InternalServerError => "Error occurred on the api server".to_string(),
 
         ApiError::ResponseError204 => "No content returned in the response".to_string(),
+        ApiError::ResponseError400 => "Bad request".to_string(),
         ApiError::ResponseError401 => "Unauthorized request".to_string(),
         ApiError::ResponseError403 => "Forbidden request".to_string(),
         ApiError::ResponseError404 => "Resource not found".to_string(),
+        ApiError::ResponseError409 => "Conflict".to_string(),
         ApiError::ResponseError429 => "Too many requests".to_string(),
         ApiError::ResponseError500 => "Internal server error".to_string(),
         ApiError::ResponseError502 => "Bad gateway".to_string(),

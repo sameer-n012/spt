@@ -2,6 +2,7 @@ use crate::client::cli::formatter;
 use crate::client::cli::parser::{CommandNode, Expr, Op};
 use crate::client::core::items::{self, Item};
 use crate::client::core::keys::{self, KEYS};
+use crate::client::core::playlist_manager::PlaylistChange;
 use crate::util::uri_helper::{get_uri_type, UriType};
 use log::debug;
 use serde_json::Value;
@@ -28,12 +29,21 @@ const COMMANDS: &[(&str, Kind, &[&str])] = &[
     ("unique", Kind::Transform, &[]),
     ("filter", Kind::Transform, &[]), // --<key> for every key in keys::KEYS
     ("queue_add", Kind::Sink, &[]),
+    (
+        "create_playlist",
+        Kind::Sink,
+        &["--name", "--public", "--private", "--local", "--remote"],
+    ),
+    ("playlist_add", Kind::Sink, &["--local", "--remote"]),
+    ("playlist_remove", Kind::Sink, &["--local", "--remote"]),
     ("device", Kind::Sink, &[]),
     ("play", Kind::Action, &[]),
     ("pause", Kind::Action, &[]),
     ("next", Kind::Action, &[]),
     ("previous", Kind::Action, &[]),
     ("volume", Kind::Action, &[]),
+    ("playlist_dedupe", Kind::Action, &["--local", "--remote"]),
+    ("playlist_delete", Kind::Action, &["--local", "--remote"]),
 ];
 
 const OUTPUT_FLAGS: &[&str] = &["-i", "-h", "-l"];
@@ -70,12 +80,16 @@ pub trait PlayerApi {
     async fn lookup(&mut self, uri: &str) -> Result<Item, String>; // one track or episode
     async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String>; // playlist or album items ny uri
     async fn audio_features(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String>;
+    async fn playlist(&mut self, change: &PlaylistChange) -> Result<String, String>;
 }
 
 pub async fn eval<A: PlayerApi>(api: &mut A, expr: &Expr) -> Result<String, String> {
     if let Expr::Command(cmd) = expr {
         if kind(&cmd.name) == Some(Kind::Action) {
             let (args, _) = split_args(cmd)?;
+            if cmd.name.starts_with("playlist_") {
+                return playlist_action(api, cmd, &args).await;
+            }
             return api.action(&cmd.name, &args).await;
         }
     }
@@ -173,7 +187,7 @@ async fn run_command<A: PlayerApi>(
             if key.needs_features() {
                 add_features(api, &mut all).await?;
             }
-            let desc = cmd.args.iter().any(|a| a.is_flag() && a.text == "--desc");
+            let desc = has_flag(cmd, "--desc");
             all.sort_by(|a, b| key.compare(a, b, desc));
             Ok(all)
         }
@@ -202,13 +216,51 @@ async fn run_command<A: PlayerApi>(
             Ok(all)
         }
         "queue_add" => {
-            let mut all = input;
-            all.extend(args.iter().map(|uri| Item::new(uri, None)));
-            if let Some(bad) = all.iter().find(|i| !i.is_playable()) {
-                return Err(format!("Error: queue_add can't queue {}", bad.id));
+            let all = playable(cmd, input, &args)?;
+            messages.push(api.queue_add(&ids(&all)).await?);
+            Ok(all)
+        }
+        "create_playlist" => {
+            remote_only(cmd)?;
+            if has_flag(cmd, "--public") && has_flag(cmd, "--private") {
+                return Err("Error: use --public or --private, not both".to_string());
             }
-            let uris: Vec<String> = all.iter().map(|i| i.id.clone()).collect();
-            messages.push(api.queue_add(&uris).await?);
+            let Some((_, first)) = values.iter().rev().find(|(f, _)| f == "--name") else {
+                return Err("Error: create_playlist needs --name <name>".to_string());
+            };
+            // one-shot mode splits a multi-word name into args, so words that are not uris
+            // are part of the name
+            let (uris, words): (Vec<String>, Vec<String>) =
+                args.into_iter().partition(|a| a.starts_with("spotify:"));
+            let name = std::iter::once(first.clone())
+                .chain(words)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let all = playable(cmd, input, &uris)?;
+            let change = PlaylistChange::Create {
+                name,
+                public: has_flag(cmd, "--public"),
+                uris: ids(&all),
+            };
+            messages.push(api.playlist(&change).await?);
+            Ok(all)
+        }
+        "playlist_add" | "playlist_remove" => {
+            remote_only(cmd)?;
+            let Some((playlist, uris)) = args.split_first().filter(|(p, _)| is_playlist(p)) else {
+                return Err(format!("Error: {} needs a playlist uri first", cmd.name));
+            };
+            let all = playable(cmd, input, uris)?;
+            if all.is_empty() {
+                return Err(format!("Error: {} got no items", cmd.name));
+            }
+            let (playlist, uris) = (playlist.clone(), ids(&all));
+            let change = if cmd.name == "playlist_add" {
+                PlaylistChange::Add { playlist, uris }
+            } else {
+                PlaylistChange::Remove { playlist, uris }
+            };
+            messages.push(api.playlist(&change).await?);
             Ok(all)
         }
         "device" => {
@@ -225,6 +277,62 @@ async fn run_command<A: PlayerApi>(
         }
         _ => Err(format!("Error: unknown command `{}`", cmd.name)),
     }
+}
+
+// playlist_dedupe / playlist_delete <playlist uris>, stops at the first error
+async fn playlist_action<A: PlayerApi>(
+    api: &mut A,
+    cmd: &CommandNode,
+    args: &[String],
+) -> Result<String, String> {
+    remote_only(cmd)?;
+    if args.is_empty() {
+        return Err(format!("Error: {} needs a playlist uri", cmd.name));
+    }
+    if let Some(bad) = args.iter().find(|a| !is_playlist(a)) {
+        return Err(format!("Error: {} is not a playlist uri", bad));
+    }
+    let mut messages = Vec::new();
+    for playlist in args {
+        let playlist = playlist.clone();
+        let change = if cmd.name == "playlist_dedupe" {
+            PlaylistChange::Dedupe { playlist }
+        } else {
+            PlaylistChange::Delete { playlist }
+        };
+        messages.push(api.playlist(&change).await?);
+    }
+    return Ok(messages.join("\n"));
+}
+
+// --local playlist changes are not built yet
+fn remote_only(cmd: &CommandNode) -> Result<(), String> {
+    if has_flag(cmd, "--local") {
+        return Err(format!("Error: {} --local is not supported yet", cmd.name));
+    }
+    return Ok(());
+}
+
+fn has_flag(cmd: &CommandNode, flag: &str) -> bool {
+    return cmd.args.iter().any(|a| a.is_flag() && a.text == flag);
+}
+
+fn is_playlist(uri: &str) -> bool {
+    return matches!(get_uri_type(uri), UriType::Playlist);
+}
+
+// input followed by the uri args, all must be tracks or episodes
+fn playable(cmd: &CommandNode, input: Vec<Item>, uris: &[String]) -> Result<Vec<Item>, String> {
+    let mut all = input;
+    all.extend(uris.iter().map(|uri| Item::new(uri, None)));
+    if let Some(bad) = all.iter().find(|i| !i.is_playable()) {
+        return Err(format!("Error: {} can't use {}", cmd.name, bad.id));
+    }
+    return Ok(all);
+}
+
+fn ids(items: &[Item]) -> Vec<String> {
+    return items.iter().map(|i| i.id.clone()).collect();
 }
 
 async fn find_device<A: PlayerApi>(api: &mut A, wanted: &str) -> Result<(String, String), String> {
@@ -309,7 +417,7 @@ async fn add_features<A: PlayerApi>(api: &mut A, items: &mut [Item]) -> Result<(
 }
 
 fn takes_value(cmd: &CommandNode, flag: &str) -> bool {
-    return flag == "--by" || (cmd.name == "filter" && flag.starts_with("--"));
+    return flag == "--by" || flag == "--name" || (cmd.name == "filter" && flag.starts_with("--"));
 }
 
 type SplitArgs = (Vec<String>, Vec<(String, String)>);
@@ -472,6 +580,10 @@ mod tests {
                 .map(|u| (u.clone(), tempo(u)))
                 .collect());
         }
+        async fn playlist(&mut self, change: &PlaylistChange) -> Result<String, String> {
+            self.calls.push(format!("{:?}", change));
+            return Ok("changed".to_string());
+        }
     }
 
     async fn run(api: &mut FakeApi, input: &str) -> Result<String, String> {
@@ -560,6 +672,99 @@ mod tests {
             ]
         );
         assert!(run(&mut api, "device Kitchen").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn playlist_changes() {
+        let mut api = FakeApi::default();
+        let (a, b) = ("spotify:track:a".to_string(), "spotify:track:b".to_string());
+        let p = "spotify:playlist:p".to_string();
+
+        // sinks pass their items on, a multi-word name comes from one-shot word splitting
+        assert_eq!(
+            run(
+                &mut api,
+                "recent 1 > create_playlist --name My Mix spotify:track:b -i"
+            )
+            .await
+            .unwrap(),
+            "changed"
+        );
+        run(&mut api, "create_playlist --name \"x y\" --public")
+            .await
+            .unwrap();
+        run(
+            &mut api,
+            "recent 2 > playlist_add spotify:playlist:p --remote",
+        )
+        .await
+        .unwrap();
+        run(
+            &mut api,
+            "playlist_remove spotify:playlist:p spotify:track:a",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            run(
+                &mut api,
+                "playlist_dedupe spotify:playlist:p spotify:playlist:q"
+            )
+            .await
+            .unwrap(),
+            "changed\nchanged"
+        );
+        run(&mut api, "playlist_delete spotify:playlist:p")
+            .await
+            .unwrap();
+        let expected = [
+            PlaylistChange::Create {
+                name: "My Mix".to_string(),
+                public: false,
+                uris: vec![a.clone(), b.clone()],
+            },
+            PlaylistChange::Create {
+                name: "x y".to_string(),
+                public: true,
+                uris: vec![],
+            },
+            PlaylistChange::Add {
+                playlist: p.clone(),
+                uris: vec![a.clone(), b.clone()],
+            },
+            PlaylistChange::Remove {
+                playlist: p.clone(),
+                uris: vec![a.clone()],
+            },
+            PlaylistChange::Dedupe {
+                playlist: p.clone(),
+            },
+            PlaylistChange::Dedupe {
+                playlist: "spotify:playlist:q".to_string(),
+            },
+            PlaylistChange::Delete { playlist: p },
+        ];
+        let expected: Vec<String> = expected.iter().map(|c| format!("{:?}", c)).collect();
+        assert_eq!(api.calls, expected);
+
+        // nothing reaches the api on bad input
+        api.calls.clear();
+        for bad in [
+            "create_playlist",
+            "create_playlist --name x --local",
+            "create_playlist --name x --public --private",
+            "devices > create_playlist --name x",
+            "playlist_add spotify:playlist:p",
+            "playlist_add spotify:track:a",
+            "now > playlist_add",
+            "now > playlist_remove spotify:playlist:p --local",
+            "playlist_dedupe",
+            "playlist_delete spotify:playlist:p spotify:album:x",
+            "now > playlist_delete spotify:playlist:p",
+        ] {
+            assert!(run(&mut api, bad).await.is_err(), "{}", bad);
+        }
+        assert!(api.calls.is_empty());
     }
 
     #[tokio::test]

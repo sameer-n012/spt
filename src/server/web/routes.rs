@@ -1,5 +1,4 @@
 use futures::future::BoxFuture;
-use futures::{StreamExt, TryStreamExt};
 use log::{debug, error, info, warn};
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -10,6 +9,7 @@ use tokio::sync::{Mutex, RwLock};
 use warp::{Filter, Rejection, Reply};
 
 use crate::server::db::db_manager::DBManager;
+use crate::server::web::playlists;
 use crate::server::web::reccobeats_proxy::ReccoBeatsProxy;
 use crate::server::web::spt_api_proxy::ApiProxy;
 use crate::util::errors::return_response_code;
@@ -63,10 +63,6 @@ async fn try_db_cache(db_manager: &Arc<DBManager>, endpoint: &str) -> Option<Val
 }
 
 type JsonReply = warp::reply::WithStatus<warp::reply::Json>;
-
-// spotify only returns 50 items per page
-const PAGE_SIZE: usize = 50;
-const PAGE_FETCHES: usize = 4;
 
 fn json_reply(res: Result<(StatusCode, Value), ApiError>) -> JsonReply {
     match res {
@@ -153,9 +149,8 @@ async fn all_items(
     prefix: &str,
     item_id: &str,
 ) -> Result<(StatusCode, Value), ApiError> {
-
     // album tracks are simplified so the album is added to each one
-    let (route, album) = if prefix == "albums" {
+    let (route, entries, album) = if prefix == "albums" {
         let (_, mut album) = cached_or_live(
             proxy,
             db_manager,
@@ -169,53 +164,38 @@ async fn all_items(
         if let Some(fields) = album.as_object_mut() {
             fields.remove("tracks");
         }
-        (format!("albums/{}/tracks", item_id), Some(album))
+        let route = format!("albums/{}/tracks", item_id);
+        (
+            route.clone(),
+            playlists::all_pages(proxy, &route).await?,
+            Some(album),
+        )
     } else {
-        (format!("playlists/{}/items", item_id), None)
+        // also refreshes the playlist's item copy in the DB
+        let (entries, _) = playlists::playlist_entries(proxy, db_manager, item_id).await?;
+        (format!("playlists/{}/items", item_id), entries, None)
     };
-
-    let page_at = |offset: usize| {
-        let params = HashMap::from([
-            ("limit".to_string(), PAGE_SIZE.to_string()),
-            ("offset".to_string(), offset.to_string()),
-            ("additional_types".to_string(), "track,episode".to_string()),
-        ]);
-        let route = &route;
-        async move { proxy.get(route, Some(params)).await.map(|(_, page)| page) }
-    };
-
-    // first page gives total
-    let first = page_at(0).await?;
-    let total = first["total"].as_u64().unwrap_or(0) as usize;
-    let rest: Vec<Value> = futures::stream::iter((PAGE_SIZE..total).step_by(PAGE_SIZE))
-        .map(page_at)
-        .buffered(PAGE_FETCHES)
-        .try_collect()
-        .await?;
 
     let mut items = Vec::new();
-    for page in std::iter::once(&first).chain(&rest) {
-        for entry in page["items"].as_array().into_iter().flatten() {
-
-            // playlist entries wrap item, removed items are null, local files have no id
-            let mut item = match &album {
-                Some(album) => {
-                    let mut track = entry.clone();
-                    track["album"] = album.clone();
-                    track
-                }
-                None if entry["is_local"].as_bool() == Some(true) => continue,
-                None => entry["item"].clone(),
-            };
-            let Some(uri) = item["uri"].as_str().map(String::from) else {
-                continue;
-            };
-            if let Err(e) = db_manager.cache_item_from_api(&uri, &item).await {
-                warn!("Failed to cache {} from {}: {}.", uri, route, e);
+    for entry in &entries {
+        // playlist entries wrap item, removed items are null, local files have no id
+        let mut item = match &album {
+            Some(album) => {
+                let mut track = entry.clone();
+                track["album"] = album.clone();
+                track
             }
-            item["added_at"] = entry["added_at"].clone();
-            items.push(item);
+            None if entry["is_local"].as_bool() == Some(true) => continue,
+            None => entry["item"].clone(),
+        };
+        let Some(uri) = item["uri"].as_str().map(String::from) else {
+            continue;
+        };
+        if let Err(e) = db_manager.cache_item_from_api(&uri, &item).await {
+            warn!("Failed to cache {} from {}: {}.", uri, route, e);
         }
+        item["added_at"] = entry["added_at"].clone();
+        items.push(item);
     }
     return Ok((StatusCode::OK, serde_json::json!({ "items": items })));
 }
@@ -357,6 +337,56 @@ fn construct_audio_features_route(
                 Ok::<_, Rejection>(json_reply(Ok((StatusCode::OK, json))))
             }
         })
+}
+
+// POST/DELETE api/spt/playlists/... playlist changes, see playlists::handle
+fn construct_playlist_route(
+    api_proxies: Arc<RwLock<HashMap<u64, Arc<ApiProxy>>>>,
+    db_manager: Arc<DBManager>,
+    last_request_time: Arc<Mutex<Instant>>,
+    client_last_activity: Arc<Mutex<HashMap<u64, Instant>>>,
+) -> impl Filter<Extract = (JsonReply,), Error = Rejection> + Clone {
+    warp::path("api")
+        .and(warp::path("spt"))
+        .and(warp::path("playlists"))
+        .and(warp::path::tail())
+        .and(warp::post().or(warp::delete()).unify())
+        .and(warp::method())
+        .and(warp::query::<HashMap<String, String>>())
+        .and(warp::body::content_length_limit(1024 * 1024))
+        .and(warp::body::json())
+        .and_then(
+            move |tail: warp::path::Tail,
+                  method: warp::http::Method,
+                  mut query: HashMap<String, String>,
+                  body: Value| {
+                let last_request_time = Arc::clone(&last_request_time);
+                let api_proxies = Arc::clone(&api_proxies);
+                let db_manager = Arc::clone(&db_manager);
+                let client_last_activity = Arc::clone(&client_last_activity);
+
+                async move {
+                    update_last_request_time(&last_request_time).await;
+                    let route = format!("api/spt/playlists/{}", tail.as_str());
+                    let proxy =
+                        match client_proxy(&mut query, &route, &api_proxies, &client_last_activity)
+                            .await
+                        {
+                            Ok(proxy) => proxy,
+                            Err(reply) => return Ok::<_, Rejection>(reply),
+                        };
+                    let res = playlists::handle(
+                        &proxy,
+                        &db_manager,
+                        method.as_str(),
+                        tail.as_str(),
+                        &body,
+                    )
+                    .await;
+                    Ok::<_, Rejection>(json_reply(res))
+                }
+            },
+        )
 }
 
 // GET routes (no body)
@@ -760,6 +790,13 @@ pub fn routes(
             Arc::clone(&api_proxies),
             Arc::clone(&db_manager),
             Arc::clone(&reccobeats),
+            Arc::clone(&last_request_time),
+            Arc::clone(&client_last_activity),
+        ))
+        .unify()
+        .or(construct_playlist_route(
+            Arc::clone(&api_proxies),
+            Arc::clone(&db_manager),
             Arc::clone(&last_request_time),
             Arc::clone(&client_last_activity),
         ))

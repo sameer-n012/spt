@@ -1,3 +1,4 @@
+use crate::server::db::playlist_ops::Entry;
 use crate::util::errors::DBError;
 use crate::util::uri_helper::{get_id_from_uri, get_uri_type, UriType};
 use sqlx::Row;
@@ -184,6 +185,113 @@ impl DBManager {
             .await
             .map_err(|_| DBError::QueryError)?;
         Ok(())
+    }
+
+    // DB copy of a playlist's items in order, None when there is no copy
+    pub async fn get_playlist_items(&self, uri: &str) -> Result<Option<Vec<Entry>>, DBError> {
+        let pool = self.connection.as_ref().unwrap();
+        let snapshot: Option<Option<String>> =
+            sqlx::query_scalar("SELECT items_snapshot_id FROM playlists WHERE uri = $1")
+                .bind(uri)
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| DBError::QueryError)?;
+        if snapshot.flatten().is_none() {
+            return Ok(None);
+        }
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT item_uri, added_at FROM playlist_items WHERE playlist_uri = $1 \
+                ORDER BY position",
+        )
+        .bind(uri)
+        .fetch_all(pool)
+        .await
+        .map_err(|_| DBError::QueryError)?;
+        return Ok(Some(
+            rows.into_iter()
+                .map(|(uri, added_at)| Entry { uri, added_at })
+                .collect(),
+        ));
+    }
+
+    // replaces the copy of a playlist's items
+    // the playlist itself must be cached already
+    pub async fn save_playlist_items(
+        &self,
+        uri: &str,
+        items: &[Entry],
+        snapshot_id: &str,
+    ) -> Result<(), DBError> {
+        let mut tx = self
+            .connection
+            .as_ref()
+            .unwrap()
+            .begin()
+            .await
+            .map_err(|_| DBError::QueryError)?;
+        let updated = sqlx::query("UPDATE playlists SET items_snapshot_id = $1 WHERE uri = $2")
+            .bind(snapshot_id)
+            .bind(uri)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| DBError::QueryError)?;
+        if updated.rows_affected() == 0 {
+            // playlist not cached, rolled back on drop
+            return Err(DBError::QueryError);
+        }
+        sqlx::query("DELETE FROM playlist_items WHERE playlist_uri = $1")
+            .bind(uri)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| DBError::QueryError)?;
+        for (position, entry) in items.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO playlist_items (playlist_uri, position, item_uri, added_at) \
+                    VALUES ($1, $2, $3, $4)",
+            )
+            .bind(uri)
+            .bind(position as i64)
+            .bind(&entry.uri)
+            .bind(&entry.added_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| DBError::QueryError)?;
+        }
+        return tx.commit().await.map_err(|_| DBError::QueryError);
+    }
+
+    // removes a playlist and its item copy (after it is deleted on spotify)
+    pub async fn delete_playlist(&self, uri: &str) -> Result<(), DBError> {
+        let mut tx = self
+            .connection
+            .as_ref()
+            .unwrap()
+            .begin()
+            .await
+            .map_err(|_| DBError::QueryError)?;
+        for query in [
+            "DELETE FROM playlist_items WHERE playlist_uri = $1",
+            "DELETE FROM playlists WHERE uri = $1",
+        ] {
+            sqlx::query(query)
+                .bind(uri)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| DBError::QueryError)?;
+        }
+        return tx.commit().await.map_err(|_| DBError::QueryError);
+    }
+
+    // true when the playlist has --local changes that are not pushed yet
+    pub async fn has_pending_changes(&self, uri: &str) -> Result<bool, DBError> {
+        return sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM playlist_transactions \
+                WHERE playlist_uri = $1 AND pushed_at IS NULL)",
+        )
+        .bind(uri)
+        .fetch_one(self.connection.as_ref().unwrap())
+        .await
+        .map_err(|_| DBError::QueryError);
     }
 
     pub async fn get_episode(&self, uri: &str) -> Result<Option<serde_json::Value>, DBError> {
@@ -548,25 +656,42 @@ impl DBManager {
             .await
             .map_err(|_| DBError::SetupError)?;
 
-        // users.spotify_id was added later, CREATE TABLE IF NOT EXISTS won't add it to old DBs
-        let has_spotify_id: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'spotify_id'",
-        )
-        .fetch_one(self.connection.as_ref().unwrap())
-        .await
-        .map_err(|_| DBError::SetupError)?;
-        if has_spotify_id == 0 {
-            sqlx::query("ALTER TABLE users ADD COLUMN spotify_id TEXT")
-                .execute(self.connection.as_ref().unwrap())
-                .await
-                .map_err(|_| DBError::SetupError)?;
-        }
+        // columns added later, CREATE TABLE IF NOT EXISTS won't add them to old DBs
+        self.add_column_if_missing("users", "spotify_id", "TEXT")
+            .await?;
+        self.add_column_if_missing("playlists", "items_snapshot_id", "TEXT")
+            .await?;
         sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS users_spotify_id ON users (spotify_id)")
             .execute(self.connection.as_ref().unwrap())
             .await
             .map_err(|_| DBError::SetupError)?;
 
         Ok(())
+    }
+
+    async fn add_column_if_missing(
+        &self,
+        table: &str,
+        column: &str,
+        sql_type: &str,
+    ) -> Result<(), DBError> {
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info($1) WHERE name = $2")
+                .bind(table)
+                .bind(column)
+                .fetch_one(self.connection.as_ref().unwrap())
+                .await
+                .map_err(|_| DBError::SetupError)?;
+        if exists == 0 {
+            sqlx::query(&format!(
+                "ALTER TABLE {} ADD COLUMN {} {}",
+                table, column, sql_type
+            ))
+            .execute(self.connection.as_ref().unwrap())
+            .await
+            .map_err(|_| DBError::SetupError)?;
+        }
+        return Ok(());
     }
 
     // stores a reccobeats audio-features object on a cached track
@@ -863,6 +988,62 @@ mod tests {
         db.setup().await.unwrap();
         db.setup().await.unwrap();
         db.save_signed_in_user("acc", "sid", "Me").await.unwrap();
+
+        db.connection.as_ref().unwrap().close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn playlist_item_copy() {
+        let path = std::env::temp_dir().join(format!("spt_copy_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut db = DBManager::new(path.to_str().unwrap().to_string(), 0);
+        db.setup().await.unwrap();
+        let uri = "spotify:playlist:p";
+        let entry = |u: &str| Entry {
+            uri: u.to_string(),
+            added_at: Some("t".to_string()),
+        };
+
+        assert!(db.save_playlist_items(uri, &[], "s1").await.is_err());
+        let playlist = serde_json::json!({
+            "uri": uri, "name": "P", "public": false, "collaborative": false,
+            "snapshot_id": "s", "owner": {"id": "sid", "display_name": "Me"}
+        });
+        db.cache_item_from_api(uri, &playlist).await.unwrap();
+        assert_eq!(db.get_playlist_items(uri).await.unwrap(), None);
+
+        let items = [
+            entry("spotify:track:a"),
+            entry("spotify:track:b"),
+            entry("spotify:track:a"),
+        ];
+        db.save_playlist_items(uri, &items, "s1").await.unwrap();
+        assert_eq!(db.get_playlist_items(uri).await.unwrap().unwrap(), items);
+        db.save_playlist_items(uri, &items[1..], "s2")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_playlist_items(uri).await.unwrap().unwrap(),
+            &items[1..]
+        );
+
+        db.cache_item_from_api(uri, &playlist).await.unwrap();
+        assert_eq!(db.get_playlist_items(uri).await.unwrap().unwrap().len(), 2);
+
+        assert!(!db.has_pending_changes(uri).await.unwrap());
+        sqlx::query(
+            "INSERT INTO playlist_transactions (playlist_uri, op, created_at) VALUES ($1, 'add', 0)",
+        )
+        .bind(uri)
+        .execute(db.connection.as_ref().unwrap())
+        .await
+        .unwrap();
+        assert!(db.has_pending_changes(uri).await.unwrap());
+
+        db.delete_playlist(uri).await.unwrap();
+        assert_eq!(db.get_playlist_items(uri).await.unwrap(), None);
+        assert!(db.get_playlist(uri).await.unwrap().is_none());
 
         db.connection.as_ref().unwrap().close().await;
         let _ = std::fs::remove_file(&path);

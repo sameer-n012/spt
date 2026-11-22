@@ -79,7 +79,7 @@ pub fn find(name: &str) -> Result<&'static Key, String> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
     Range(Option<f64>, Option<f64>), // inclusive, none is unbounded
-    Contains(String), // case insensitive contains
+    Contains(String),                // case insensitive contains
     Is(bool),
 }
 

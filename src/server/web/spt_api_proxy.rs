@@ -654,7 +654,8 @@ impl ApiProxy {
 
             // match status code
             match status.as_u16() {
-                200 => return Ok((status, read_json(response).await?)),
+                // 201 for create playlist, add playlist items
+                200 | 201 => return Ok((status, read_json(response).await?)),
                 204 => return Ok((status, serde_json::json!({}))),
                 401 if attempt == 0 => {
                     // token rejected before its expiry, drop it so validate_auth refreshes

@@ -1,5 +1,6 @@
 pub mod server {
     pub mod web {
+        pub mod playlists;
         pub mod reccobeats_proxy;
         pub mod routes;
         pub mod server;
@@ -7,6 +8,7 @@ pub mod server {
     }
     pub mod db {
         pub mod db_manager;
+        pub mod playlist_ops;
         pub mod transaction_manager;
     }
 }
