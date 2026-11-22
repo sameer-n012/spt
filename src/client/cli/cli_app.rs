@@ -3,6 +3,8 @@ use crate::client::cli::parser::{parse, tokenize, verify_flags, ParseError};
 use crate::client::core::playback_manager::PlaybackManager;
 use crate::client::local_api_proxy::ApiProxy;
 use log::debug;
+use rustyline::error::ReadlineError;
+use rustyline::DefaultEditor;
 
 use std::collections::HashSet;
 // use crate::core::playlist_manager::PlaylistManager;
@@ -198,11 +200,56 @@ async fn run(api_proxy: &mut ApiProxy, input: String) -> Result<String, String> 
     return eval(&mut playback_manager, &expr).await;
 }
 
-pub async fn run_cli(api_proxy: &mut ApiProxy, args: Vec<String>) {
-    let input = args[1..].join(" ");
+// runs one line and prints the result, false on error
+async fn run_and_print(api_proxy: &mut ApiProxy, input: String) -> bool {
     match run(api_proxy, input).await {
-        Ok(output) if output.is_empty() => {}
-        Ok(output) => println!("{}", output),
-        Err(e) => eprintln!("{}", e),
+        Ok(output) => {
+            if !output.is_empty() {
+                println!("{}", output);
+            }
+            return true;
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            return false;
+        }
     }
+}
+
+// spt> prompt until exit/quit/ctrl-d, ctrl-c clears the line. history is in memory only
+async fn console(api_proxy: &mut ApiProxy) -> Result<(), ReadlineError> {
+    let mut editor = DefaultEditor::new()?;
+    loop {
+        let line = match editor.readline("spt> ") {
+            Ok(line) => line,
+            Err(ReadlineError::Interrupted) => continue,
+            Err(ReadlineError::Eof) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        editor.add_history_entry(line)?;
+        if line == "exit" || line == "quit" {
+            return Ok(());
+        }
+        run_and_print(api_proxy, line.to_string()).await;
+    }
+}
+
+// no args opens the console, otherwise the args are one line. returns the exit code
+pub async fn run_cli(api_proxy: &mut ApiProxy, args: Vec<String>) -> i32 {
+    if args.len() > 1 {
+        return if run_and_print(api_proxy, args[1..].join(" ")).await {
+            0
+        } else {
+            1
+        };
+    }
+    if let Err(e) = console(api_proxy).await {
+        eprintln!("Error: {}", e);
+        return 1;
+    }
+    return 0;
 }

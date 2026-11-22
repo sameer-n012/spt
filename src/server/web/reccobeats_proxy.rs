@@ -4,15 +4,19 @@ use crate::util::uri_helper::get_id_from_uri;
 use log::{debug, warn};
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 use tokio::sync::RwLock;
 
-// audio features from reccobeats
+// reccobeats only takes <=40 ids per request + rate limit times
+const BATCH_SIZE: usize = 40;
+const BATCH_PAUSE: Duration = Duration::from_millis(500);
+
 #[derive(Debug)]
 pub struct ReccoBeatsProxy {
     client: Client,
     base_url: String,
-    backoff: RwLock<SystemTime>, // time to start api calls again
+    backoff: RwLock<SystemTime>,
 }
 
 impl ReccoBeatsProxy {
@@ -24,19 +28,28 @@ impl ReccoBeatsProxy {
         };
     }
 
-    // audio features for one spotify track id, none if reccobeats doesn't know the track
+    // audio features for one spotify track id, none if reccobeats doesn't know track
     pub async fn audio_features(&self, spotify_id: &str) -> Result<Option<Value>, ApiError> {
-        // features are best effort, skip rather than wait out a backoff
+        let mut found = self.audio_features_batch(&[spotify_id.to_string()]).await?;
+        return Ok(found.remove(spotify_id));
+    }
+
+    // batched version of audio_features()
+    pub async fn audio_features_batch(
+        &self,
+        spotify_ids: &[String],
+    ) -> Result<HashMap<String, Value>, ApiError> {
         if *self.backoff.read().await > SystemTime::now() {
             return Err(ApiError::ResponseError429);
         }
 
-        // /v1/track/{id}/audio-features only takes reccobeats ids, this route takes spotify ids
+        // /v1/track/{id}/audio-features only takes reccobeats ids,
+        // this route takes spotify ids
         let url = format!("{}/v1/audio-features", self.base_url);
         let response = match self
             .client
             .get(&url)
-            .query(&[("ids", spotify_id)])
+            .query(&[("ids", spotify_ids.join(","))])
             .send()
             .await
         {
@@ -51,17 +64,18 @@ impl ReccoBeatsProxy {
                     .json()
                     .await
                     .map_err(|_| ApiError::ResponseParseError)?;
-                // results don't echo the requested id, match on the spotify url instead
-                let suffix = format!("/track/{}", spotify_id);
-                return Ok(json["content"].as_array().and_then(|items| {
-                    items
-                        .iter()
-                        .find(|item| item["href"].as_str().is_some_and(|h| h.ends_with(&suffix)))
-                        .cloned()
-                }));
+
+                // results aren't in request order and don't echo the requested ids
+                // the spotify id is the end of the spotify url
+                let mut found = HashMap::new();
+                for item in json["content"].as_array().into_iter().flatten() {
+                    if let Some(id) = item["href"].as_str().and_then(|h| h.rsplit('/').next()) {
+                        found.insert(id.to_string(), item.clone());
+                    }
+                }
+                return Ok(found);
             }
             StatusCode::TOO_MANY_REQUESTS => {
-                // backoff if rate limited, 5s default
                 let retry_after = response
                     .headers()
                     .get("Retry-After")
@@ -90,6 +104,52 @@ impl ReccoBeatsProxy {
             Err(e) => warn!("Failed to get audio features for {}: {}.", uri, e),
         }
     }
+
+    // gets features for each track uri from db and reccobeats, saves to db.
+    // if reccobeats fails, returns without the features for those tracks
+    pub async fn features_for(&self, db_manager: &DBManager, uris: &[String]) -> Vec<Value> {
+        let mut result = Vec::new();
+        let mut missing = Vec::new();
+        for uri in uris {
+            match db_manager.get_audio_features(uri).await {
+                Ok(Some(features)) => result.push(with_uri(features, uri)),
+                _ => missing.extend(get_id_from_uri(uri).map(|id| (uri, id))),
+            }
+        }
+
+        for (i, chunk) in missing.chunks(BATCH_SIZE).enumerate() {
+            if i > 0 {
+                tokio::time::sleep(BATCH_PAUSE).await;
+            }
+            let ids: Vec<String> = chunk.iter().map(|(_, id)| id.clone()).collect();
+            let found = match self.audio_features_batch(&ids).await {
+                Ok(found) => found,
+                Err(e) => {
+                    warn!(
+                        "Failed to get audio features for {} tracks: {}.",
+                        ids.len(),
+                        e
+                    );
+                    break;
+                }
+            };
+            for (uri, id) in chunk {
+                let Some(features) = found.get(id) else {
+                    continue;
+                };
+                if let Err(e) = db_manager.save_audio_features(uri, features).await {
+                    warn!("Failed to save audio features for {}: {}.", uri, e);
+                }
+                result.push(with_uri(features.clone(), uri));
+            }
+        }
+        return result;
+    }
+}
+
+fn with_uri(mut features: Value, uri: &str) -> Value {
+    features["uri"] = Value::from(uri);
+    return features;
 }
 
 #[cfg(test)]
@@ -117,7 +177,7 @@ mod tests {
         ]});
     }
 
-    // mock reccobeats: known ids get the recorded content, "limited" gets a 429
+    // reccobeats mock
     fn mock_server() -> (String, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
@@ -132,11 +192,17 @@ mod tests {
                         warp::http::StatusCode::TOO_MANY_REQUESTS,
                     );
                 }
-                let body = if recorded().to_string().contains(&ids) {
-                    recorded()
-                } else {
-                    serde_json::json!({"content": []})
-                };
+                let content: Vec<Value> = recorded()["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| {
+                        let href = item["href"].as_str().unwrap();
+                        ids.split(',').any(|id| href.ends_with(id))
+                    })
+                    .cloned()
+                    .collect();
+                let body = serde_json::json!({ "content": content });
                 warp::reply::with_status(warp::reply::json(&body), warp::http::StatusCode::OK)
             });
         let (addr, server) = warp::serve(route).bind_ephemeral(([127, 0, 0, 1], 0));
@@ -163,6 +229,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn features_for_uses_db_then_one_batch() {
+        let (url, calls) = mock_server();
+        let recco = ReccoBeatsProxy::new(url);
+        let path = std::env::temp_dir().join(format!("spt_rb_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut db = DBManager::new(path.to_str().unwrap().to_string(), 0);
+        db.setup().await.unwrap();
+
+        let track = serde_json::json!({
+            "uri": "spotify:track:0EdMqiKs9LKXhspeQhl4RZ", "name": "T", "track_number": 1,
+            "disc_number": 1, "duration_ms": 1000, "explicit": false, "artists": [],
+            "album": {"uri": "spotify:album:a", "name": "A", "album_type": "album",
+                      "release_date": "2020-01-01"}
+        });
+        db.cache_item_from_api("spotify:track:0EdMqiKs9LKXhspeQhl4RZ", &track)
+            .await
+            .unwrap();
+
+        let uris: Vec<String> = [
+            "0EdMqiKs9LKXhspeQhl4RZ",
+            "1fJFuvU2ldmeAm5nFIHcPP",
+            "unknown",
+        ]
+        .iter()
+        .map(|id| format!("spotify:track:{}", id))
+        .collect();
+        let tempos = |features: Vec<Value>| {
+            let mut t: Vec<String> = features
+                .iter()
+                .map(|f| format!("{} {}", f["uri"].as_str().unwrap(), f["tempo"]))
+                .collect();
+            t.sort();
+            t
+        };
+        let expected = [
+            "spotify:track:0EdMqiKs9LKXhspeQhl4RZ 118.005",
+            "spotify:track:1fJFuvU2ldmeAm5nFIHcPP 95.594",
+        ];
+
+        assert_eq!(tempos(recco.features_for(&db, &uris).await), expected);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        assert_eq!(tempos(recco.features_for(&db, &uris).await), expected);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(db
+            .get_audio_features("spotify:track:0EdMqiKs9LKXhspeQhl4RZ")
+            .await
+            .unwrap()
+            .is_some());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn rate_limit_sets_backoff_and_skips_calls() {
         let (url, calls) = mock_server();
         let recco = ReccoBeatsProxy::new(url);
@@ -171,7 +291,6 @@ mod tests {
             recco.audio_features("limited").await,
             Err(ApiError::ResponseError429)
         ));
-        // within the 5s default backoff: no request is sent
         assert!(matches!(
             recco.audio_features("1fJFuvU2ldmeAm5nFIHcPP").await,
             Err(ApiError::ResponseError429)

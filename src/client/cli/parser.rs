@@ -66,8 +66,14 @@ pub struct Arg {
 }
 
 impl Arg {
+    // a negative number (-10..-3) is a value not a flag
     pub fn is_flag(&self) -> bool {
-        return !self.quoted && self.text.len() > 1 && self.text.starts_with('-');
+        let mut chars = self.text.chars();
+        return !self.quoted
+            && chars.next() == Some('-')
+            && chars
+                .next()
+                .is_some_and(|c| !c.is_ascii_digit() && c != '.');
     }
 }
 
@@ -423,6 +429,7 @@ mod tests {
         check("list A -i - list B", "(- (list A -i) (list B))");
         check("list A>sort --desc", "(> (list A) (sort --desc))");
         check("device Living Room", "(device Living Room)");
+        check("filter --tempo -10..-3", "(filter --tempo -10..-3)");
     }
 
     #[test]

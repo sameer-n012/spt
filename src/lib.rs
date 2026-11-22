@@ -36,6 +36,7 @@ pub mod client {
     }
     pub mod core {
         pub mod items;
+        pub mod keys;
         pub mod playback_manager;
         pub mod playlist_manager;
         pub mod search_manager;

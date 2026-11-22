@@ -1,7 +1,6 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
-
 #[derive(Debug, Clone)]
 pub struct Item {
     pub id: String,
@@ -16,6 +15,23 @@ impl Item {
         };
     }
 
+    // a spotify object as json, null gives none
+    pub fn from_json(json: &Value) -> Option<Item> {
+        return json["uri"]
+            .as_str()
+            .map(|uri| Item::new(uri, Some(json.clone())));
+    }
+
+    // json array to vec, nulls filtered out
+    pub fn from_array(json: &Value) -> Vec<Item> {
+        return json
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Item::from_json)
+            .collect();
+    }
+
     pub fn is_device(&self) -> bool {
         return self.id.starts_with("device:");
     }
@@ -24,7 +40,6 @@ impl Item {
         return self.id.starts_with("spotify:track:") || self.id.starts_with("spotify:episode:");
     }
 }
-
 
 // left items, then right items
 pub fn cat(mut left: Vec<Item>, right: Vec<Item>) -> Vec<Item> {
@@ -120,5 +135,14 @@ mod tests {
         assert!(Item::new("device:abc", None).is_device());
         assert!(Item::new("spotify:episode:e", None).is_playable());
         assert!(!Item::new("spotify:album:a", None).is_playable());
+    }
+
+    #[test]
+    fn items_from_json() {
+        let track = serde_json::json!({"uri": "spotify:track:t", "name": "T"});
+        assert_eq!(Item::from_json(&track).unwrap().id, "spotify:track:t");
+        assert!(Item::from_json(&Value::Null).is_none());
+        let list = serde_json::json!([track, null]);
+        assert_eq!(ids(Item::from_array(&list)), "spotify:track:t");
     }
 }

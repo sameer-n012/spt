@@ -599,7 +599,41 @@ impl DBManager {
         Ok(())
     }
 
-    // upserts the signed-in user keyed by account_id
+    // stored audio features in reccobeats field names,
+    // none if the track or its features are missing
+    pub async fn get_audio_features(
+        &self,
+        uri: &str,
+    ) -> Result<Option<serde_json::Value>, DBError> {
+        let row = sqlx::query(
+            "SELECT acousticness, danceability, energy, instrumentalness, liveness, loudness, \
+                speechiness, tempo, valence, pitch_class_key FROM tracks \
+                WHERE uri = $1 AND tempo IS NOT NULL",
+        )
+        .bind(uri)
+        .fetch_optional(self.connection.as_ref().unwrap())
+        .await
+        .map_err(|_| DBError::QueryError)?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let num = |col: &str| row.try_get::<Option<f64>, _>(col).ok().flatten();
+        return Ok(Some(serde_json::json!({
+            "acousticness": num("acousticness"),
+            "danceability": num("danceability"),
+            "energy": num("energy"),
+            "instrumentalness": num("instrumentalness"),
+            "liveness": num("liveness"),
+            "loudness": num("loudness"),
+            "speechiness": num("speechiness"),
+            "tempo": num("tempo"),
+            "valence": num("valence"),
+            "key": row.try_get::<Option<i64>, _>("pitch_class_key").ok().flatten(),
+        })));
+    }
+
+    // upserts signed in user using account_id
     pub async fn save_signed_in_user(
         &self,
         account_id: &str,
@@ -618,7 +652,6 @@ impl DBManager {
         .await
         .map_err(|_| DBError::QueryError)?;
 
-        // playlists cached before sign-in point at the owner placeholder row (keyed by spotify id)
         sqlx::query("UPDATE playlists SET user_id = $1 WHERE user_id = $2")
             .bind(account_id)
             .bind(spotify_id)
@@ -629,7 +662,8 @@ impl DBManager {
         Ok(())
     }
 
-    // counter is one of play_count, skip_count, replay_count
+    // counter must be:
+    // play_count, skip_count, or replay_count
     async fn increment_count(
         &self,
         user_id: &str,
@@ -730,7 +764,7 @@ impl DBManager {
         uri: &str,
         position: i64,
     ) -> Result<(), DBError> {
-        // last seen item/position for this user, None on first poll
+        // last seen item/position for this user, none on first poll
         let prev: Option<(String, i64)> =
             sqlx::query_as("SELECT item_uri, position FROM play_history WHERE user_id = $1")
                 .bind(user_id)
@@ -1106,6 +1140,10 @@ mod tests {
         db.cache_item_from_api("spotify:track:t", &track)
             .await
             .unwrap();
+        assert_eq!(
+            db.get_audio_features("spotify:track:t").await.unwrap(),
+            None
+        );
 
         let features = |key: i64| {
             serde_json::json!({"acousticness": 0.1, "danceability": 0.2, "energy": 0.3,
@@ -1123,8 +1161,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored().await.unwrap(), (Some(120.5), Some(-5.5), Some(9)));
+        let read = db
+            .get_audio_features("spotify:track:t")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (read["tempo"].clone(), read["key"].clone()),
+            (120.5.into(), 9.into())
+        );
+        assert_eq!(
+            db.get_audio_features("spotify:track:x").await.unwrap(),
+            None
+        );
 
-        // re-caching the track updates metadata only, features stay
+        // re-caching the track updates metadata only, keep features
         db.cache_item_from_api("spotify:track:t", &track)
             .await
             .unwrap();

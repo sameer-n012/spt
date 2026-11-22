@@ -1,9 +1,8 @@
 use crate::client::local_api_proxy::ApiProxy;
 
-// stub: user/status info (planned `user` command)
 #[derive(Debug)]
 pub struct StatusManager<'a> {
-    #[allow(dead_code)] // used once the feature is built
+    #[allow(dead_code)] // TODO remove when implemented
     api_manager: &'a mut ApiProxy,
 }
 

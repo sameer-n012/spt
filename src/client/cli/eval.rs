@@ -1,8 +1,11 @@
 use crate::client::cli::formatter;
 use crate::client::cli::parser::{CommandNode, Expr, Op};
 use crate::client::core::items::{self, Item};
+use crate::client::core::keys::{self, KEYS};
+use crate::util::uri_helper::{get_uri_type, UriType};
 use log::debug;
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -20,6 +23,10 @@ const COMMANDS: &[(&str, Kind, &[&str])] = &[
     ("recent", Kind::Source, &[]),
     ("queue", Kind::Source, &[]),
     ("devices", Kind::Source, &[]),
+    ("list", Kind::Source, &[]),
+    ("sort", Kind::Transform, &["--by", "--desc"]),
+    ("unique", Kind::Transform, &[]),
+    ("filter", Kind::Transform, &[]), // --<key> for every key in keys::KEYS
     ("queue_add", Kind::Sink, &[]),
     ("device", Kind::Sink, &[]),
     ("play", Kind::Action, &[]),
@@ -40,6 +47,9 @@ pub fn command_flags() -> HashMap<String, Vec<String>> {
         .iter()
         .map(|(name, kind, own)| {
             let mut flags: Vec<String> = own.iter().map(|f| f.to_string()).collect();
+            if *name == "filter" {
+                flags.extend(KEYS.iter().map(|k| format!("--{}", k.name)));
+            }
             if *kind != Kind::Action {
                 flags.extend(OUTPUT_FLAGS.iter().map(|f| f.to_string()));
             }
@@ -56,16 +66,17 @@ pub trait PlayerApi {
     async fn devices(&mut self) -> Result<Vec<Item>, String>;
     async fn queue_add(&mut self, uris: &[String]) -> Result<String, String>;
     async fn transfer(&mut self, device_id: &str, name: &str) -> Result<String, String>;
-    async fn action(&mut self, name: &str, args: &[String]) -> Option<String>;
+    async fn action(&mut self, name: &str, args: &[String]) -> Result<String, String>;
+    async fn lookup(&mut self, uri: &str) -> Result<Item, String>; // one track or episode
+    async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String>; // playlist or album items ny uri
+    async fn audio_features(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String>;
 }
 
 pub async fn eval<A: PlayerApi>(api: &mut A, expr: &Expr) -> Result<String, String> {
     if let Expr::Command(cmd) = expr {
         if kind(&cmd.name) == Some(Kind::Action) {
-            return Ok(api
-                .action(&cmd.name, &plain_args(cmd))
-                .await
-                .unwrap_or_default());
+            let (args, _) = split_args(cmd)?;
+            return api.action(&cmd.name, &args).await;
         }
     }
     check_no_actions(expr)?;
@@ -137,7 +148,7 @@ async fn run_command<A: PlayerApi>(
     input: Vec<Item>,
     messages: &mut Vec<String>,
 ) -> Result<Vec<Item>, String> {
-    let args = plain_args(cmd);
+    let (args, values) = split_args(cmd)?;
     debug!("Evaluating command {} with args {:?}", cmd.name, args);
 
     match cmd.name.as_str() {
@@ -154,6 +165,42 @@ async fn run_command<A: PlayerApi>(
         }
         "queue" => Ok(items::cat(input, api.queue().await?)),
         "devices" => Ok(items::cat(input, api.devices().await?)),
+        "list" => with_args(api, input, &args).await,
+        "sort" => {
+            let by = values.iter().rev().find(|(f, _)| f == "--by");
+            let key = keys::find(by.map(|(_, v)| v.as_str()).unwrap_or("name"))?;
+            let mut all = with_args(api, input, &args).await?;
+            if key.needs_features() {
+                add_features(api, &mut all).await?;
+            }
+            let desc = cmd.args.iter().any(|a| a.is_flag() && a.text == "--desc");
+            all.sort_by(|a, b| key.compare(a, b, desc));
+            Ok(all)
+        }
+        "unique" => {
+            let mut seen = HashSet::new();
+            let all = with_args(api, input, &args).await?;
+            Ok(all
+                .into_iter()
+                .filter(|i| seen.insert(i.id.clone()))
+                .collect())
+        }
+        "filter" => {
+            if values.is_empty() {
+                return Err("Error: filter needs a key and value, e.g. --tempo 90..120".to_string());
+            }
+            let mut filters = Vec::new();
+            for (flag, value) in &values {
+                let key = keys::find(&flag[2..])?;
+                filters.push((key, key.parse_filter(value)?));
+            }
+            let mut all = with_args(api, input, &args).await?;
+            if filters.iter().any(|(key, _)| key.needs_features()) {
+                add_features(api, &mut all).await?;
+            }
+            all.retain(|item| filters.iter().all(|(key, f)| key.matches(f, item)));
+            Ok(all)
+        }
         "queue_add" => {
             let mut all = input;
             all.extend(args.iter().map(|uri| Item::new(uri, None)));
@@ -203,13 +250,87 @@ fn device_name(item: &Item) -> String {
         .to_string();
 }
 
-fn plain_args(cmd: &CommandNode) -> Vec<String> {
-    return cmd
-        .args
-        .iter()
-        .filter(|a| !a.is_flag())
-        .map(|a| a.text.clone())
-        .collect();
+// input followed by the items given as uri args, with data infilled
+async fn with_args<A: PlayerApi>(
+    api: &mut A,
+    input: Vec<Item>,
+    args: &[String],
+) -> Result<Vec<Item>, String> {
+    let mut all = input;
+    all.extend(args.iter().map(|uri| Item::new(uri, None)));
+    return resolve(api, all).await;
+}
+
+// items without data infilled
+// playlists/albums expand to their items, tracks/episodes are looked up
+async fn resolve<A: PlayerApi>(api: &mut A, items: Vec<Item>) -> Result<Vec<Item>, String> {
+    let mut result = Vec::new();
+    for item in items {
+        if item.data.is_some() {
+            result.push(item);
+            continue;
+        }
+        match get_uri_type(&item.id) {
+            UriType::Playlist | UriType::Album => result.extend(api.expand(&item.id).await?),
+            UriType::Track | UriType::Episode => result.push(api.lookup(&item.id).await?),
+            _ => {
+                return Err(format!(
+                    "Error: can't use `{}`, give track, episode, album or playlist uris",
+                    item.id
+                ))
+            }
+        }
+    }
+    return Ok(result);
+}
+
+// adds audio features
+async fn add_features<A: PlayerApi>(api: &mut A, items: &mut [Item]) -> Result<(), String> {
+    let mut uris = Vec::new();
+    for item in items.iter() {
+        let missing = item
+            .data
+            .as_ref()
+            .is_some_and(|d| d.get("audio_features").is_none());
+        if missing && item.id.starts_with("spotify:track:") && !uris.contains(&item.id) {
+            uris.push(item.id.clone());
+        }
+    }
+    if uris.is_empty() {
+        return Ok(());
+    }
+    let features = api.audio_features(&uris).await?;
+    for item in items.iter_mut() {
+        if let (Some(data), Some(f)) = (item.data.as_mut(), features.get(&item.id)) {
+            data["audio_features"] = f.clone();
+        }
+    }
+    return Ok(());
+}
+
+fn takes_value(cmd: &CommandNode, flag: &str) -> bool {
+    return flag == "--by" || (cmd.name == "filter" && flag.starts_with("--"));
+}
+
+type SplitArgs = (Vec<String>, Vec<(String, String)>);
+
+fn split_args(cmd: &CommandNode) -> Result<SplitArgs, String> {
+    let mut plain = Vec::new();
+    let mut values = Vec::new();
+    let mut args = cmd.args.iter();
+    while let Some(arg) = args.next() {
+        if !arg.is_flag() {
+            plain.push(arg.text.clone());
+        } else if takes_value(cmd, &arg.text) {
+            match args.next() {
+                Some(value) if !value.is_flag() => {
+                    values.push((arg.text.clone(), value.text.clone()))
+                }
+                _ => return Err(format!("Error: {} needs a value", arg.text)),
+            }
+        }
+    }
+    return Ok((plain, values));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,10 +445,32 @@ mod tests {
             self.calls.push(format!("transfer {}", device_id));
             return Ok(format!("Changing playback device to {}", name));
         }
-        async fn action(&mut self, name: &str, args: &[String]) -> Option<String> {
+        async fn action(&mut self, name: &str, args: &[String]) -> Result<String, String> {
             self.calls
                 .push(format!("{} {}", name, args.join(" ")).trim().to_string());
-            return Some(format!("ran {}", name));
+            return Ok(format!("ran {}", name));
+        }
+        async fn lookup(&mut self, uri: &str) -> Result<Item, String> {
+            let id = uri.strip_prefix("spotify:track:").ok_or("not a track")?;
+            return Ok(track(id));
+        }
+        // playlist p = b c a
+        async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String> {
+            self.calls.push(format!("expand {}", uri));
+            return Ok(vec![track("b"), track("c"), track("a")]);
+        }
+        // a 120 bpm, b 90 bpm, others unknown
+        async fn audio_features(
+            &mut self,
+            uris: &[String],
+        ) -> Result<HashMap<String, Value>, String> {
+            self.calls.push(format!("audio_features {}", uris.len()));
+            let tempo = |id: &str| json!({"tempo": if id.ends_with('a') { 120 } else { 90 }});
+            return Ok(uris
+                .iter()
+                .filter(|u| u.ends_with('a') || u.ends_with('b'))
+                .map(|u| (u.clone(), tempo(u)))
+                .collect());
         }
     }
 
@@ -438,5 +581,61 @@ mod tests {
 
         assert_eq!(run(&mut api, "next 2").await.unwrap(), "ran next");
         assert_eq!(api.calls, ["next 2"]);
+    }
+
+    #[tokio::test]
+    async fn list_sort_unique_filter() {
+        let mut api = FakeApi::default();
+        let ids =
+            |s: Result<String, String>| s.unwrap().replace("spotify:track:", "").replace('\n', " ");
+        let p = "spotify:playlist:p";
+
+        assert_eq!(ids(run(&mut api, &format!("list {} -i", p)).await), "b c a");
+        assert_eq!(
+            run(&mut api, "list spotify:track:x").await.unwrap(),
+            "\"X\" - Album by Artist"
+        );
+        assert_eq!(
+            ids(run(&mut api, "now > list spotify:track:x -i").await),
+            "a x"
+        );
+        assert_eq!(ids(run(&mut api, "recent 4 > unique -i").await), "a b c");
+        assert_eq!(
+            ids(run(&mut api, "sort spotify:track:b spotify:track:a --desc -i").await),
+            "b a"
+        );
+
+        api.calls.clear();
+        assert_eq!(
+            ids(run(&mut api, &format!("list {} > sort --by tempo -i", p)).await),
+            "b a c"
+        );
+        assert_eq!(
+            api.calls,
+            [format!("expand {}", p), "audio_features 3".to_string()]
+        );
+        assert_eq!(
+            ids(run(&mut api, &format!("list {} > sort --by tempo --desc -i", p)).await),
+            "a b c"
+        );
+        assert_eq!(
+            ids(run(&mut api, &format!("list {} > filter --tempo 100.. -i", p)).await),
+            "a"
+        );
+        assert_eq!(
+            ids(run(&mut api, "recent 4 > filter --name a --explicit false -i").await),
+            ""
+        );
+        assert_eq!(
+            ids(run(&mut api, "recent 4 > filter --name A -i").await),
+            "a a"
+        );
+
+        let err = |s: Result<String, String>| s.unwrap_err();
+        assert!(err(run(&mut api, "list spotify:artist:z").await).contains("can't use"));
+        assert!(err(run(&mut api, "now > sort --by bogus").await).contains("tempo"));
+        assert!(err(run(&mut api, "now > filter --tempo").await).contains("needs a value"));
+        assert!(err(run(&mut api, "now > filter").await).contains("needs a key"));
+        assert!(err(run(&mut api, "now > filter --tempo fast").await).contains("bad value"));
     }
 }

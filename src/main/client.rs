@@ -39,11 +39,12 @@ async fn main() {
     let mut api_proxy = client::local_api_proxy::ApiProxy::new();
     if let Err(e) = api_proxy.setup().await {
         error!("Failed to set up API proxy: {}", e);
-        return;
+        std::process::exit(1);
     }
 
     let args = std::env::args().collect::<Vec<String>>();
-    client::cli::cli_app::run_cli(&mut api_proxy, args).await;
+    let code = client::cli::cli_app::run_cli(&mut api_proxy, args).await;
 
     info!("Stopping client.");
+    std::process::exit(code);
 }

@@ -1,4 +1,5 @@
 use futures::future::BoxFuture;
+use futures::{StreamExt, TryStreamExt};
 use log::{debug, error, info, warn};
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -61,6 +62,164 @@ async fn try_db_cache(db_manager: &Arc<DBManager>, endpoint: &str) -> Option<Val
     result.ok().flatten()
 }
 
+type JsonReply = warp::reply::WithStatus<warp::reply::Json>;
+
+// spotify only returns 50 items per page
+const PAGE_SIZE: usize = 50;
+const PAGE_FETCHES: usize = 4;
+
+fn json_reply(res: Result<(StatusCode, Value), ApiError>) -> JsonReply {
+    match res {
+        Ok((status, json)) => warp::reply::with_status(warp::reply::json(&json), status),
+        Err(err) => warp::reply::with_status(
+            warp::reply::json(&serde_json::json!({ "error": format!("Error: {}", err) })),
+            return_response_code(err),
+        ),
+    }
+}
+
+fn forbidden() -> JsonReply {
+    return warp::reply::with_status(
+        warp::reply::json(&serde_json::json!({})),
+        warp::http::StatusCode::FORBIDDEN,
+    );
+}
+
+// takes client_id out of the query, marks the client active and returns
+// its proxy
+async fn client_proxy(
+    query: &mut HashMap<String, String>,
+    route: &str,
+    api_proxies: &RwLock<HashMap<u64, Arc<ApiProxy>>>,
+    client_last_activity: &Mutex<HashMap<u64, Instant>>,
+) -> Result<Arc<ApiProxy>, JsonReply> {
+    let Some(client_id) = query
+        .remove("client_id")
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        error!("Received call to route /{} without client_id.", route);
+        return Err(forbidden());
+    };
+    client_last_activity
+        .lock()
+        .await
+        .insert(client_id, Instant::now());
+    info!(
+        "Received call to route /{} from client_id {}.",
+        route, client_id
+    );
+
+    let proxy = api_proxies.read().await.get(&client_id).map(Arc::clone);
+    return proxy.ok_or_else(|| {
+        error!("No proxy found for client_id {}.", client_id);
+        forbidden()
+    });
+}
+
+// one item (tracks/{id}) from the cache, or from spotify then cached
+async fn cached_or_live(
+    proxy: &ApiProxy,
+    db_manager: &Arc<DBManager>,
+    reccobeats: &ReccoBeatsProxy,
+    prefix: &str,
+    spotify_uri_type: &str,
+    item_id: &str,
+    params: HashMap<String, String>,
+) -> Result<(StatusCode, Value), ApiError> {
+    let route = format!("{}/{}", prefix, item_id);
+    if let Some(cached_json) = try_db_cache(db_manager, &route).await {
+        return Ok((StatusCode::OK, cached_json));
+    }
+
+    let (status, json) = proxy.get(&route, Some(params)).await?;
+    if status == StatusCode::OK {
+        let spotify_uri = format!("spotify:{}:{}", spotify_uri_type, item_id);
+        if let Err(e) = db_manager.cache_item_from_api(&spotify_uri, &json).await {
+            warn!("Failed to cache {} after live fetch: {}.", spotify_uri, e);
+        } else if prefix == "tracks" {
+            reccobeats
+                .cache_audio_features(db_manager, &spotify_uri)
+                .await;
+        }
+    }
+    return Ok((status, json));
+}
+
+// get all pages of items
+async fn all_items(
+    proxy: &ApiProxy,
+    db_manager: &Arc<DBManager>,
+    reccobeats: &ReccoBeatsProxy,
+    prefix: &str,
+    item_id: &str,
+) -> Result<(StatusCode, Value), ApiError> {
+
+    // album tracks are simplified so the album is added to each one
+    let (route, album) = if prefix == "albums" {
+        let (_, mut album) = cached_or_live(
+            proxy,
+            db_manager,
+            reccobeats,
+            "albums",
+            "album",
+            item_id,
+            HashMap::new(),
+        )
+        .await?;
+        if let Some(fields) = album.as_object_mut() {
+            fields.remove("tracks");
+        }
+        (format!("albums/{}/tracks", item_id), Some(album))
+    } else {
+        (format!("playlists/{}/items", item_id), None)
+    };
+
+    let page_at = |offset: usize| {
+        let params = HashMap::from([
+            ("limit".to_string(), PAGE_SIZE.to_string()),
+            ("offset".to_string(), offset.to_string()),
+            ("additional_types".to_string(), "track,episode".to_string()),
+        ]);
+        let route = &route;
+        async move { proxy.get(route, Some(params)).await.map(|(_, page)| page) }
+    };
+
+    // first page gives total
+    let first = page_at(0).await?;
+    let total = first["total"].as_u64().unwrap_or(0) as usize;
+    let rest: Vec<Value> = futures::stream::iter((PAGE_SIZE..total).step_by(PAGE_SIZE))
+        .map(page_at)
+        .buffered(PAGE_FETCHES)
+        .try_collect()
+        .await?;
+
+    let mut items = Vec::new();
+    for page in std::iter::once(&first).chain(&rest) {
+        for entry in page["items"].as_array().into_iter().flatten() {
+
+            // playlist entries wrap item, removed items are null, local files have no id
+            let mut item = match &album {
+                Some(album) => {
+                    let mut track = entry.clone();
+                    track["album"] = album.clone();
+                    track
+                }
+                None if entry["is_local"].as_bool() == Some(true) => continue,
+                None => entry["item"].clone(),
+            };
+            let Some(uri) = item["uri"].as_str().map(String::from) else {
+                continue;
+            };
+            if let Err(e) = db_manager.cache_item_from_api(&uri, &item).await {
+                warn!("Failed to cache {} from {}: {}.", uri, route, e);
+            }
+            item["added_at"] = entry["added_at"].clone();
+            items.push(item);
+        }
+    }
+    return Ok((StatusCode::OK, serde_json::json!({ "items": items })));
+}
+
 // Builds a GET route for a single-item lookup by Spotify ID, e.g. "api/spt-fwd/tracks/{id}".
 // Serves from the SQLite cache when present; otherwise fetches live from Spotify and caches
 // the result (best-effort) for next time. `prefix` is the plural route segment ("tracks"),
@@ -73,8 +232,7 @@ fn construct_lookup_by_id_route(
     reccobeats: Arc<ReccoBeatsProxy>,
     last_request_time: Arc<Mutex<Instant>>,
     client_last_activity: Arc<Mutex<HashMap<u64, Instant>>>,
-) -> impl Filter<Extract = (warp::reply::WithStatus<warp::reply::Json>,), Error = Rejection> + Clone
-{
+) -> impl Filter<Extract = (JsonReply,), Error = Rejection> + Clone {
     warp::path("api")
         .and(warp::path("spt-fwd"))
         .and(warp::path(prefix))
@@ -82,7 +240,7 @@ fn construct_lookup_by_id_route(
         .and(warp::path::end())
         .and(warp::get())
         .and(warp::query::<HashMap<String, String>>())
-        .and_then(move |item_id: String, query: HashMap<String, String>| {
+        .and_then(move |item_id: String, mut query: HashMap<String, String>| {
             let last_request_time = Arc::clone(&last_request_time);
             let api_proxies = Arc::clone(&api_proxies);
             let db_manager = Arc::clone(&db_manager);
@@ -91,79 +249,112 @@ fn construct_lookup_by_id_route(
 
             async move {
                 update_last_request_time(&last_request_time).await;
+                let route = format!("api/spt-fwd/{}/{}", prefix, item_id);
+                let proxy =
+                    match client_proxy(&mut query, &route, &api_proxies, &client_last_activity)
+                        .await
+                    {
+                        Ok(proxy) => proxy,
+                        Err(reply) => return Ok::<_, Rejection>(reply),
+                    };
+                let res = cached_or_live(
+                    &proxy,
+                    &db_manager,
+                    &reccobeats,
+                    prefix,
+                    spotify_uri_type,
+                    &item_id,
+                    query,
+                )
+                .await;
+                Ok::<_, Rejection>(json_reply(res))
+            }
+        })
+}
 
-                let client_id = query.get("client_id").and_then(|s| s.parse::<u64>().ok());
-                let Some(client_id) = client_id else {
-                    error!(
-                        "Received call to route /api/spt-fwd/{}/{} without client_id.",
-                        prefix, item_id
-                    );
-                    return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                        warp::reply::json(&serde_json::json!({})),
-                        warp::http::StatusCode::FORBIDDEN,
-                    ));
-                };
+// GET route for all items of a collection, e.g. "api/spt-fwd/playlists/{id}/items"
+fn construct_all_items_route(
+    prefix: &'static str,
+    sub: &'static str,
+    api_proxies: Arc<RwLock<HashMap<u64, Arc<ApiProxy>>>>,
+    db_manager: Arc<DBManager>,
+    reccobeats: Arc<ReccoBeatsProxy>,
+    last_request_time: Arc<Mutex<Instant>>,
+    client_last_activity: Arc<Mutex<HashMap<u64, Instant>>>,
+) -> impl Filter<Extract = (JsonReply,), Error = Rejection> + Clone {
+    warp::path("api")
+        .and(warp::path("spt-fwd"))
+        .and(warp::path(prefix))
+        .and(warp::path::param::<String>())
+        .and(warp::path(sub))
+        .and(warp::path::end())
+        .and(warp::get())
+        .and(warp::query::<HashMap<String, String>>())
+        .and_then(move |item_id: String, mut query: HashMap<String, String>| {
+            let last_request_time = Arc::clone(&last_request_time);
+            let api_proxies = Arc::clone(&api_proxies);
+            let db_manager = Arc::clone(&db_manager);
+            let reccobeats = Arc::clone(&reccobeats);
+            let client_last_activity = Arc::clone(&client_last_activity);
 
+            async move {
+                update_last_request_time(&last_request_time).await;
+                let route = format!("api/spt-fwd/{}/{}/{}", prefix, item_id, sub);
+                let proxy =
+                    match client_proxy(&mut query, &route, &api_proxies, &client_last_activity)
+                        .await
+                    {
+                        Ok(proxy) => proxy,
+                        Err(reply) => return Ok::<_, Rejection>(reply),
+                    };
+                let res = all_items(&proxy, &db_manager, &reccobeats, prefix, &item_id).await;
+                Ok::<_, Rejection>(json_reply(res))
+            }
+        })
+}
+
+// GET api/spt-fwd/audio-features?ids=<spotify track ids, comma separated>
+// features from db or reccobeats, best effort
+fn construct_audio_features_route(
+    api_proxies: Arc<RwLock<HashMap<u64, Arc<ApiProxy>>>>,
+    db_manager: Arc<DBManager>,
+    reccobeats: Arc<ReccoBeatsProxy>,
+    last_request_time: Arc<Mutex<Instant>>,
+    client_last_activity: Arc<Mutex<HashMap<u64, Instant>>>,
+) -> impl Filter<Extract = (JsonReply,), Error = Rejection> + Clone {
+    warp::path("api")
+        .and(warp::path("spt-fwd"))
+        .and(warp::path("audio-features"))
+        .and(warp::path::end())
+        .and(warp::get())
+        .and(warp::query::<HashMap<String, String>>())
+        .and_then(move |mut query: HashMap<String, String>| {
+            let last_request_time = Arc::clone(&last_request_time);
+            let api_proxies = Arc::clone(&api_proxies);
+            let db_manager = Arc::clone(&db_manager);
+            let reccobeats = Arc::clone(&reccobeats);
+            let client_last_activity = Arc::clone(&client_last_activity);
+
+            async move {
+                update_last_request_time(&last_request_time).await;
+                let route = "api/spt-fwd/audio-features";
+                // no spotify call, but only known clients may use it
+                if let Err(reply) =
+                    client_proxy(&mut query, route, &api_proxies, &client_last_activity).await
                 {
-                    let mut activity_map = client_last_activity.lock().await;
-                    activity_map.insert(client_id, Instant::now());
+                    return Ok::<_, Rejection>(reply);
                 }
-
-                info!(
-                    "Received call to route /api/spt-fwd/{}/{} from client_id {}.",
-                    prefix, item_id, client_id
-                );
-
-                let proxy = {
-                    let proxies = api_proxies.read().await;
-                    proxies.get(&client_id).map(Arc::clone)
-                };
-                let Some(proxy) = proxy else {
-                    error!("No proxy found for client_id {}.", client_id);
-                    return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                        warp::reply::json(&serde_json::json!({})),
-                        warp::http::StatusCode::FORBIDDEN,
-                    ));
-                };
-
-                let shortened_route = format!("{}/{}", prefix, item_id);
-
-                if let Some(cached_json) = try_db_cache(&db_manager, &shortened_route).await {
-                    return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                        warp::reply::json(&cached_json),
-                        warp::http::StatusCode::OK,
-                    ));
-                }
-
-                let mut fwd_params = query.clone();
-                fwd_params.remove("client_id");
-
-                match proxy.get(&shortened_route, Some(fwd_params)).await {
-                    Ok((status, json)) => {
-                        if status == StatusCode::OK {
-                            let spotify_uri = format!("spotify:{}:{}", spotify_uri_type, item_id);
-                            if let Err(e) =
-                                db_manager.cache_item_from_api(&spotify_uri, &json).await
-                            {
-                                warn!("Failed to cache {} after live fetch: {}.", spotify_uri, e);
-                            } else if prefix == "tracks" {
-                                reccobeats
-                                    .cache_audio_features(&db_manager, &spotify_uri)
-                                    .await;
-                            }
-                        }
-                        Ok::<_, warp::Rejection>(warp::reply::with_status(
-                            warp::reply::json(&json),
-                            status,
-                        ))
-                    }
-                    Err(err) => Ok::<_, warp::Rejection>(warp::reply::with_status(
-                        warp::reply::json(&serde_json::json!({
-                            "error": format!("Error: {}", err)
-                        })),
-                        return_response_code(err),
-                    )),
-                }
+                let uris: Vec<String> = query
+                    .get("ids")
+                    .map(|ids| ids.as_str())
+                    .unwrap_or("")
+                    .split(',')
+                    .filter(|id| !id.is_empty())
+                    .map(|id| format!("spotify:track:{}", id))
+                    .collect();
+                let features = reccobeats.features_for(&db_manager, &uris).await;
+                let json = serde_json::json!({ "audio_features": features });
+                Ok::<_, Rejection>(json_reply(Ok((StatusCode::OK, json))))
             }
         })
 }
@@ -547,6 +738,33 @@ pub fn routes(
             )
         })
         .fold(api_routes, |acc, route| acc.or(route).unify().boxed());
+
+    // every item of a collection, e.g. api/spt-fwd/playlists/{id}/items
+    let api_routes = [("playlists", "items"), ("albums", "tracks")]
+        .into_iter()
+        .map(|(prefix, sub)| {
+            construct_all_items_route(
+                prefix,
+                sub,
+                Arc::clone(&api_proxies),
+                Arc::clone(&db_manager),
+                Arc::clone(&reccobeats),
+                Arc::clone(&last_request_time),
+                Arc::clone(&client_last_activity),
+            )
+        })
+        .fold(api_routes, |acc, route| acc.or(route).unify().boxed());
+
+    let api_routes = api_routes
+        .or(construct_audio_features_route(
+            Arc::clone(&api_proxies),
+            Arc::clone(&db_manager),
+            Arc::clone(&reccobeats),
+            Arc::clone(&last_request_time),
+            Arc::clone(&client_last_activity),
+        ))
+        .unify()
+        .boxed();
 
     let ping_route = warp::path("ping").and(warp::path::end()).and_then({
         let last_request_time = Arc::clone(&last_request_time);

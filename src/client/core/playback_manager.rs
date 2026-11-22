@@ -1,5 +1,7 @@
 use crate::client::cli::eval::PlayerApi;
 use crate::client::core::items::Item;
+use crate::client::core::playlist_manager::PlaylistManager;
+use crate::client::core::search_manager::SearchManager;
 use crate::client::local_api_proxy::ApiProxy;
 use crate::util::errors::ApiError;
 use serde_json::{json, Value};
@@ -21,12 +23,6 @@ fn player_error(err: &ApiError) -> String {
     }
 }
 
-fn item_from(json: &Value) -> Option<Item> {
-    return json["uri"]
-        .as_str()
-        .map(|uri| Item::new(uri, Some(json.clone())));
-}
-
 #[derive(Debug)]
 pub struct PlaybackManager<'a> {
     api_manager: &'a mut ApiProxy,
@@ -37,7 +33,7 @@ impl<'a> PlaybackManager<'a> {
         return PlaybackManager { api_manager };
     }
 
-    pub async fn play(&self) -> Option<String> {
+    pub async fn play(&self) -> Result<String, String> {
         let res = self
             .api_manager
             .put("api/spt-fwd/me/player/play", None, None)
@@ -46,22 +42,22 @@ impl<'a> PlaybackManager<'a> {
         if res.is_ok() {
             let (status, _) = res.unwrap();
             if status.as_u16() == 200 || status.as_u16() == 204 {
-                return Some("Now Playing.".to_string());
+                return Ok("Now Playing.".to_string());
             } else if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Some("User not authorized".to_string());
+                return Err("User not authorized".to_string());
             } else if status.as_u16() == 429 {
-                return Some("Rate limit exceeded".to_string());
+                return Err("Rate limit exceeded".to_string());
             } else {
-                return Some(format!("Error: {}", status));
+                return Err(format!("Error: {}", status));
             }
         } else if let Err(err) = &res {
-            return Some(player_error(err));
+            return Err(player_error(err));
         }
 
-        return Some("Unknown error.".to_string());
+        return Err("Unknown error.".to_string());
     }
 
-    pub async fn pause(&self) -> Option<String> {
+    pub async fn pause(&self) -> Result<String, String> {
         let res = self
             .api_manager
             .put("api/spt-fwd/me/player/pause", None, None)
@@ -70,22 +66,22 @@ impl<'a> PlaybackManager<'a> {
         if res.is_ok() {
             let (status, _) = res.unwrap();
             if status.as_u16() == 200 || status.as_u16() == 204 {
-                return Some("Now Paused.".to_string());
+                return Ok("Now Paused.".to_string());
             } else if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Some("User not authorized".to_string());
+                return Err("User not authorized".to_string());
             } else if status.as_u16() == 429 {
-                return Some("Rate limit exceeded".to_string());
+                return Err("Rate limit exceeded".to_string());
             } else {
-                return Some(format!("Error: {}", status));
+                return Err(format!("Error: {}", status));
             }
         } else if let Err(err) = &res {
-            return Some(player_error(err));
+            return Err(player_error(err));
         }
 
-        return Some("Unknown error.".to_string());
+        return Err("Unknown error.".to_string());
     }
 
-    pub async fn next(&self, n: u8) -> Option<String> {
+    pub async fn next(&self, n: u8) -> Result<String, String> {
         let mut results = Vec::with_capacity(n as usize);
 
         for _ in 0..n {
@@ -133,10 +129,13 @@ impl<'a> PlaybackManager<'a> {
             ),
         );
 
-        return Some(output.join("\n"));
+        if all_failed > 0 {
+            return Err(output.join("\n"));
+        }
+        return Ok(output.join("\n"));
     }
 
-    pub async fn previous(&self, n: u8) -> Option<String> {
+    pub async fn previous(&self, n: u8) -> Result<String, String> {
         let mut results = Vec::with_capacity(n as usize);
 
         for _ in 0..n {
@@ -184,10 +183,13 @@ impl<'a> PlaybackManager<'a> {
             ),
         );
 
-        return Some(output.join("\n"));
+        if all_failed > 0 {
+            return Err(output.join("\n"));
+        }
+        return Ok(output.join("\n"));
     }
 
-    pub async fn set_volume(&self, level: u8) -> Option<String> {
+    pub async fn set_volume(&self, level: u8) -> Result<String, String> {
         let mut params = HashMap::new();
         params.insert("volume_percent".to_string(), level.to_string());
 
@@ -199,44 +201,44 @@ impl<'a> PlaybackManager<'a> {
         if res.is_ok() {
             let (status, _) = res.unwrap();
             if status.as_u16() == 200 || status.as_u16() == 204 {
-                return Some(format!("Volume set to {}%.", level));
+                return Ok(format!("Volume set to {}%.", level));
             } else if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Some("User not authorized".to_string());
+                return Err("User not authorized".to_string());
             } else if status.as_u16() == 429 {
-                return Some("Rate limit exceeded".to_string());
+                return Err("Rate limit exceeded".to_string());
             } else {
-                return Some(format!("Error: {}", status));
+                return Err(format!("Error: {}", status));
             }
         } else if let Err(err) = &res {
-            return Some(player_error(err));
+            return Err(player_error(err));
         }
 
-        return Some("Unknown error.".to_string());
+        return Err("Unknown error.".to_string());
     }
 
-    pub async fn get_volume(&self) -> Option<String> {
+    pub async fn get_volume(&self) -> Result<String, String> {
         let res = self.api_manager.get("api/spt-fwd/me/player", None).await;
 
         if res.is_ok() {
             let (status, json) = res.unwrap();
             if status.as_u16() == 200 {
-                return Some(format!(
+                return Ok(format!(
                     "Volume: {}% ({})",
                     json["device"]["volume_percent"],
                     json["device"]["name"].as_str().unwrap_or("null"),
                 ));
             } else if status.as_u16() == 204 {
-                return Some("No active device.".to_string());
+                return Err("No active device.".to_string());
             } else if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Some("User not authorized".to_string());
+                return Err("User not authorized".to_string());
             } else if status.as_u16() == 429 {
-                return Some("Rate limit exceeded".to_string());
+                return Err("Rate limit exceeded".to_string());
             }
         } else if res.is_err() {
-            return Some(format!("Error: {}", res.unwrap_err()));
+            return Err(format!("Error: {}", res.unwrap_err()));
         }
 
-        return Some("Unknown error.".to_string());
+        return Err("Unknown error.".to_string());
     }
 
     async fn get_json(
@@ -259,7 +261,7 @@ impl PlayerApi for PlaybackManager<'_> {
         let json = self
             .get_json("api/spt-fwd/me/player/currently-playing", Some(params))
             .await?;
-        return Ok(item_from(&json["item"]).into_iter().collect());
+        return Ok(Item::from_json(&json["item"]).into_iter().collect());
     }
 
     async fn recent(&mut self, n: u8) -> Result<Vec<Item>, String> {
@@ -271,18 +273,13 @@ impl PlayerApi for PlaybackManager<'_> {
             .as_array()
             .unwrap_or(&vec![])
             .iter()
-            .filter_map(|item| item_from(&item["track"]))
+            .filter_map(|item| Item::from_json(&item["track"]))
             .collect());
     }
 
     async fn queue(&mut self) -> Result<Vec<Item>, String> {
         let json = self.get_json("api/spt-fwd/me/player/queue", None).await?;
-        return Ok(json["queue"]
-            .as_array()
-            .unwrap_or(&vec![])
-            .iter()
-            .filter_map(item_from)
-            .collect());
+        return Ok(Item::from_array(&json["queue"]));
     }
 
     async fn devices(&mut self) -> Result<Vec<Item>, String> {
@@ -334,7 +331,7 @@ impl PlayerApi for PlaybackManager<'_> {
         return Ok(format!("Changing playback device to {}", name));
     }
 
-    async fn action(&mut self, name: &str, args: &[String]) -> Option<String> {
+    async fn action(&mut self, name: &str, args: &[String]) -> Result<String, String> {
         let count = |default: u8| {
             args.first()
                 .and_then(|s| s.parse::<u8>().ok())
@@ -352,12 +349,26 @@ impl PlayerApi for PlaybackManager<'_> {
                     let level = args.first().and_then(|s| s.parse::<u8>().ok());
                     match level {
                         Some(level) if level <= 100 => self.set_volume(level).await,
-                        _ => Some("Volume level must be between 0 and 100".to_string()),
+                        _ => Err("Volume level must be between 0 and 100".to_string()),
                     }
                 }
             }
-            _ => Some(format!("Error: unknown command `{}`", name)),
+            _ => Err(format!("Error: unknown command `{}`", name)),
         }
+    }
+
+    async fn lookup(&mut self, uri: &str) -> Result<Item, String> {
+        return SearchManager::new(self.api_manager).lookup(uri).await;
+    }
+
+    async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String> {
+        return PlaylistManager::new(self.api_manager).items(uri).await;
+    }
+
+    async fn audio_features(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String> {
+        return SearchManager::new(self.api_manager)
+            .audio_features(uris)
+            .await;
     }
 }
 
@@ -373,12 +384,5 @@ mod tests {
             player_error(&ApiError::ResponseError429),
             format!("Error: {}", ApiError::ResponseError429)
         );
-    }
-
-    #[test]
-    fn items_from_json() {
-        let track = json!({"uri": "spotify:track:t", "name": "T"});
-        assert_eq!(item_from(&track).unwrap().id, "spotify:track:t");
-        assert!(item_from(&Value::Null).is_none());
     }
 }

@@ -28,6 +28,7 @@ chrono = { version = "0.4", features = ["serde"] }
 log = "0.4"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
 futures = "0.3"
+rustyline = { version = "18", default-features = false }
 
 [lints.clippy]
 needless_return = "allow"
