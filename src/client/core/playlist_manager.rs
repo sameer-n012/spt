@@ -53,7 +53,8 @@ impl<'a> PlaylistManager<'a> {
         let endpoint = match get_uri_type(uri) {
             UriType::Playlist => format!("api/spt-fwd/playlists/{}/items", id),
             UriType::Album => format!("api/spt-fwd/albums/{}/tracks", id),
-            _ => return Err(format!("Error: {} is not a playlist or album", uri)),
+            UriType::Show => format!("api/spt-fwd/shows/{}/episodes", id),
+            _ => return Err(format!("Error: {} is not a playlist, album or show", uri)),
         };
         let (_, json) = self
             .api_manager

@@ -191,7 +191,10 @@ async fn run_command<A: PlayerApi>(
         }
         "queue" => Ok(items::cat(input, api.queue().await?)),
         "devices" => Ok(items::cat(input, api.devices().await?)),
-        "list" => with_args(api, input, &args).await,
+        "list" => {
+            let all = with_args(api, input, &args).await?;
+            expand_containers(api, all).await
+        }
         "search" => {
             // quotes are needed only for words that are operators or flags ("rock and roll")
             let query = args.join(" ");
@@ -265,7 +268,7 @@ async fn run_command<A: PlayerApi>(
             Ok(all)
         }
         "queue_add" => {
-            let all = playable(cmd, input, &args)?;
+            let all = playable(api, cmd, input, &args).await?;
             messages.push(api.queue_add(&ids(&all)).await?);
             Ok(all)
         }
@@ -286,7 +289,7 @@ async fn run_command<A: PlayerApi>(
                 .chain(words)
                 .collect::<Vec<_>>()
                 .join(" ");
-            let all = playable(cmd, input, &uris)?;
+            let all = playable(api, cmd, input, &uris).await?;
             let change = PlaylistChange::Create {
                 name,
                 public: has_flag(cmd, "--public"),
@@ -300,7 +303,7 @@ async fn run_command<A: PlayerApi>(
             let Some((playlist, uris)) = args.split_first().filter(|(p, _)| is_playlist(p)) else {
                 return Err(format!("Error: {} needs a playlist uri first", cmd.name));
             };
-            let all = playable(cmd, input, uris)?;
+            let all = playable(api, cmd, input, uris).await?;
             if all.is_empty() {
                 return Err(format!("Error: {} got no items", cmd.name));
             }
@@ -398,14 +401,46 @@ fn is_playlist(uri: &str) -> bool {
     return matches!(get_uri_type(uri), UriType::Playlist);
 }
 
-// input followed by the uri args, all must be tracks or episodes
-fn playable(cmd: &CommandNode, input: Vec<Item>, uris: &[String]) -> Result<Vec<Item>, String> {
+// input followed by the uri args, playlists/albums/shows expanded
+// then all must be tracks or episodes
+async fn playable<A: PlayerApi>(
+    api: &mut A,
+    cmd: &CommandNode,
+    input: Vec<Item>,
+    uris: &[String],
+) -> Result<Vec<Item>, String> {
     let mut all = input;
     all.extend(uris.iter().map(|uri| Item::new(uri, None)));
-    if let Some(bad) = all.iter().find(|i| !i.is_playable()) {
+    if let Some(bad) = all
+        .iter()
+        .find(|i| !i.is_playable() && !is_container(&i.id))
+    {
         return Err(format!("Error: {} can't use {}", cmd.name, bad.id));
     }
-    return Ok(all);
+    return expand_containers(api, all).await;
+}
+
+fn is_container(uri: &str) -> bool {
+    return matches!(
+        get_uri_type(uri),
+        UriType::Playlist | UriType::Album | UriType::Show
+    );
+}
+
+// playlists/albums/shows replaced by their items
+async fn expand_containers<A: PlayerApi>(
+    api: &mut A,
+    items: Vec<Item>,
+) -> Result<Vec<Item>, String> {
+    let mut result = Vec::new();
+    for item in items {
+        if is_container(&item.id) {
+            result.extend(api.expand(&item.id).await?);
+        } else {
+            result.push(item);
+        }
+    }
+    return Ok(result);
 }
 
 fn ids(items: &[Item]) -> Vec<String> {
@@ -447,7 +482,7 @@ async fn with_args<A: PlayerApi>(
 }
 
 // items without data infilled
-// playlists/albums expand to their items, tracks/episodes are looked up
+// playlists/albums/shows expand to their items, tracks/episodes are looked up
 async fn resolve<A: PlayerApi>(api: &mut A, items: Vec<Item>) -> Result<Vec<Item>, String> {
     let mut result = Vec::new();
     for item in items {
@@ -456,11 +491,13 @@ async fn resolve<A: PlayerApi>(api: &mut A, items: Vec<Item>) -> Result<Vec<Item
             continue;
         }
         match get_uri_type(&item.id) {
-            UriType::Playlist | UriType::Album => result.extend(api.expand(&item.id).await?),
+            UriType::Playlist | UriType::Album | UriType::Show => {
+                result.extend(api.expand(&item.id).await?)
+            }
             UriType::Track | UriType::Episode => result.push(api.lookup(&item.id).await?),
             _ => {
                 return Err(format!(
-                    "Error: can't use `{}`, give track, episode, album or playlist uris",
+                    "Error: can't use `{}`, give track, episode, album, show or playlist uris",
                     item.id
                 ))
             }
@@ -664,6 +701,10 @@ mod tests {
                 let data = json!({"type": "album", "uri": "spotify:album:x", "name": "LP",
                     "artists": [{"name": "Band"}]});
                 found.push(Item::new("spotify:album:x", Some(data)));
+            }
+            if types.iter().any(|t| t == "artist") {
+                let data = json!({"type": "artist", "uri": "spotify:artist:z", "name": "Band"});
+                found.push(Item::new("spotify:artist:z", Some(data)));
             }
             return Ok(found);
         }
@@ -986,6 +1027,69 @@ mod tests {
             assert!(run(&mut api, bad).await.is_err(), "{}", bad);
         }
         assert!(api.calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_and_sinks_expand_containers() {
+        let mut api = FakeApi::default();
+        let ids =
+            |s: Result<String, String>| s.unwrap().replace("spotify:track:", "").replace('\n', " ");
+        assert_eq!(
+            ids(run(&mut api, "search x --type album > list -i").await),
+            "b c a"
+        );
+        assert_eq!(ids(run(&mut api, "list spotify:show:s -i").await), "b c a");
+        assert_eq!(
+            ids(run(&mut api, "search x --type album > head -n 1 -i").await),
+            "spotify:album:x"
+        );
+        run(&mut api, "search x --type track,album -n 1 > queue_add")
+            .await
+            .unwrap();
+        run(&mut api, "queue_add spotify:playlist:p").await.unwrap();
+        let p = "spotify:playlist:p";
+        run(
+            &mut api,
+            &format!("now > playlist_add {} spotify:show:s", p),
+        )
+        .await
+        .unwrap();
+        let calls: Vec<&String> = api
+            .calls
+            .iter()
+            .filter(|c| !c.starts_with("search"))
+            .collect();
+        let added = PlaylistChange::Add {
+            playlist: p.to_string(),
+            uris: ["a", "b", "c", "a"]
+                .iter()
+                .map(|id| format!("spotify:track:{}", id))
+                .collect(),
+        };
+        assert_eq!(
+            calls,
+            [
+                "expand spotify:album:x",
+                "expand spotify:show:s",
+                "expand spotify:album:x",
+                "queue_add spotify:track:s0 spotify:track:b spotify:track:c spotify:track:a",
+                "expand spotify:playlist:p",
+                "queue_add spotify:track:b spotify:track:c spotify:track:a",
+                "expand spotify:show:s",
+                &format!("{:?}", added),
+            ]
+        );
+
+        // artists and devices still fail, before any expand
+        api.calls.clear();
+        for bad in [
+            "queue_add spotify:album:y spotify:artist:z",
+            "search x --type artist > queue_add",
+            "devices > create_playlist --name x",
+        ] {
+            assert!(run(&mut api, bad).await.is_err(), "{}", bad);
+        }
+        assert!(api.calls.iter().all(|c| !c.starts_with("expand")));
     }
 
     #[tokio::test]

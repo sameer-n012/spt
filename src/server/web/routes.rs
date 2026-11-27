@@ -152,26 +152,31 @@ async fn all_items(
     prefix: &str,
     item_id: &str,
 ) -> Result<(StatusCode, Value), ApiError> {
-    // album tracks are simplified so the album is added to each one
-    let (route, entries, album) = if prefix == "albums" {
-        let (_, mut album) = cached_or_live(
+    // album tracks and show episodes are simplified so the parent is added to each one
+    let parent = match prefix {
+        "albums" => Some(("album", "tracks")),
+        "shows" => Some(("show", "episodes")),
+        _ => None,
+    };
+    let (route, entries, parent) = if let Some((typ, sub)) = parent {
+        let (_, mut parent) = cached_or_live(
             proxy,
             db_manager,
             reccobeats,
-            "albums",
-            "album",
+            prefix,
+            typ,
             item_id,
             HashMap::new(),
         )
         .await?;
-        if let Some(fields) = album.as_object_mut() {
-            fields.remove("tracks");
+        if let Some(fields) = parent.as_object_mut() {
+            fields.remove(sub);
         }
-        let route = format!("albums/{}/tracks", item_id);
+        let route = format!("{}/{}/{}", prefix, item_id, sub);
         (
             route.clone(),
             playlists::all_pages(proxy, &route).await?,
-            Some(album),
+            Some((typ, parent)),
         )
     } else {
         // a playlist with pending local changes is read from DB
@@ -188,11 +193,13 @@ async fn all_items(
     let mut items = Vec::new();
     for entry in &entries {
         // playlist entries wrap item, removed items are null, local files have no id
-        let mut item = match &album {
-            Some(album) => {
-                let mut track = entry.clone();
-                track["album"] = album.clone();
-                track
+        // unavailable show episodes are null
+        let mut item = match &parent {
+            Some(_) if entry.is_null() => continue,
+            Some((typ, parent)) => {
+                let mut child = entry.clone();
+                child[*typ] = parent.clone();
+                child
             }
             None if entry["is_local"].as_bool() == Some(true) => continue,
             None => entry["item"].clone(),
@@ -838,20 +845,24 @@ pub fn routes(
         .fold(api_routes, |acc, route| acc.or(route).unify().boxed());
 
     // every item of a collection, e.g. api/spt-fwd/playlists/{id}/items
-    let api_routes = [("playlists", "items"), ("albums", "tracks")]
-        .into_iter()
-        .map(|(prefix, sub)| {
-            construct_all_items_route(
-                prefix,
-                sub,
-                Arc::clone(&api_proxies),
-                Arc::clone(&db_manager),
-                Arc::clone(&reccobeats),
-                Arc::clone(&last_request_time),
-                Arc::clone(&client_last_activity),
-            )
-        })
-        .fold(api_routes, |acc, route| acc.or(route).unify().boxed());
+    let api_routes = [
+        ("playlists", "items"),
+        ("albums", "tracks"),
+        ("shows", "episodes"),
+    ]
+    .into_iter()
+    .map(|(prefix, sub)| {
+        construct_all_items_route(
+            prefix,
+            sub,
+            Arc::clone(&api_proxies),
+            Arc::clone(&db_manager),
+            Arc::clone(&reccobeats),
+            Arc::clone(&last_request_time),
+            Arc::clone(&client_last_activity),
+        )
+    })
+    .fold(api_routes, |acc, route| acc.or(route).unify().boxed());
 
     let api_routes = api_routes
         .or(construct_audio_features_route(
