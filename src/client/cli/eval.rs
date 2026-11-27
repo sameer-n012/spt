@@ -80,7 +80,7 @@ pub trait PlayerApi {
     async fn lookup(&mut self, uri: &str) -> Result<Item, String>; // one track or episode
     async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String>; // playlist or album items ny uri
     async fn audio_features(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String>;
-    async fn playlist(&mut self, change: &PlaylistChange) -> Result<String, String>;
+    async fn playlist(&mut self, change: &PlaylistChange, local: bool) -> Result<String, String>;
 }
 
 pub async fn eval<A: PlayerApi>(api: &mut A, expr: &Expr) -> Result<String, String> {
@@ -221,7 +221,7 @@ async fn run_command<A: PlayerApi>(
             Ok(all)
         }
         "create_playlist" => {
-            remote_only(cmd)?;
+            let local = is_local(cmd)?;
             if has_flag(cmd, "--public") && has_flag(cmd, "--private") {
                 return Err("Error: use --public or --private, not both".to_string());
             }
@@ -230,8 +230,9 @@ async fn run_command<A: PlayerApi>(
             };
             // one-shot mode splits a multi-word name into args, so words that are not uris
             // are part of the name
-            let (uris, words): (Vec<String>, Vec<String>) =
-                args.into_iter().partition(|a| a.starts_with("spotify:"));
+            let (uris, words): (Vec<String>, Vec<String>) = args
+                .into_iter()
+                .partition(|a| a.starts_with("spotify:") || a.starts_with("spt:"));
             let name = std::iter::once(first.clone())
                 .chain(words)
                 .collect::<Vec<_>>()
@@ -242,11 +243,11 @@ async fn run_command<A: PlayerApi>(
                 public: has_flag(cmd, "--public"),
                 uris: ids(&all),
             };
-            messages.push(api.playlist(&change).await?);
+            messages.push(api.playlist(&change, local).await?);
             Ok(all)
         }
         "playlist_add" | "playlist_remove" => {
-            remote_only(cmd)?;
+            let local = is_local(cmd)?;
             let Some((playlist, uris)) = args.split_first().filter(|(p, _)| is_playlist(p)) else {
                 return Err(format!("Error: {} needs a playlist uri first", cmd.name));
             };
@@ -260,7 +261,7 @@ async fn run_command<A: PlayerApi>(
             } else {
                 PlaylistChange::Remove { playlist, uris }
             };
-            messages.push(api.playlist(&change).await?);
+            messages.push(api.playlist(&change, local).await?);
             Ok(all)
         }
         "device" => {
@@ -285,7 +286,7 @@ async fn playlist_action<A: PlayerApi>(
     cmd: &CommandNode,
     args: &[String],
 ) -> Result<String, String> {
-    remote_only(cmd)?;
+    let local = is_local(cmd)?;
     if args.is_empty() {
         return Err(format!("Error: {} needs a playlist uri", cmd.name));
     }
@@ -300,17 +301,18 @@ async fn playlist_action<A: PlayerApi>(
         } else {
             PlaylistChange::Delete { playlist }
         };
-        messages.push(api.playlist(&change).await?);
+        messages.push(api.playlist(&change, local).await?);
     }
     return Ok(messages.join("\n"));
 }
 
-// --local playlist changes are not built yet
-fn remote_only(cmd: &CommandNode) -> Result<(), String> {
-    if has_flag(cmd, "--local") {
-        return Err(format!("Error: {} --local is not supported yet", cmd.name));
+// --local (DB copy only) or --remote (default)
+fn is_local(cmd: &CommandNode) -> Result<bool, String> {
+    let local = has_flag(cmd, "--local");
+    if local && has_flag(cmd, "--remote") {
+        return Err("Error: use --local or --remote, not both".to_string());
     }
-    return Ok(());
+    return Ok(local);
 }
 
 fn has_flag(cmd: &CommandNode, flag: &str) -> bool {
@@ -580,8 +582,13 @@ mod tests {
                 .map(|u| (u.clone(), tempo(u)))
                 .collect());
         }
-        async fn playlist(&mut self, change: &PlaylistChange) -> Result<String, String> {
-            self.calls.push(format!("{:?}", change));
+        async fn playlist(
+            &mut self,
+            change: &PlaylistChange,
+            local: bool,
+        ) -> Result<String, String> {
+            let suffix = if local { " local" } else { "" };
+            self.calls.push(format!("{:?}{}", change, suffix));
             return Ok("changed".to_string());
         }
     }
@@ -747,17 +754,46 @@ mod tests {
         let expected: Vec<String> = expected.iter().map(|c| format!("{:?}", c)).collect();
         assert_eq!(api.calls, expected);
 
-        // nothing reaches the api on bad input
+        api.calls.clear();
+        let l = "spt:playlist:3".to_string();
+        run(&mut api, "create_playlist --name x --local spt:track:z")
+            .await
+            .unwrap_err();
+        run(&mut api, "now > create_playlist --name x --local")
+            .await
+            .unwrap();
+        run(&mut api, "now > playlist_add spt:playlist:3 --local")
+            .await
+            .unwrap();
+        run(&mut api, "playlist_delete spt:playlist:3 --local")
+            .await
+            .unwrap();
+        let expected = [
+            PlaylistChange::Create {
+                name: "x".to_string(),
+                public: false,
+                uris: vec![a.clone()],
+            },
+            PlaylistChange::Add {
+                playlist: l.clone(),
+                uris: vec![a.clone()],
+            },
+            PlaylistChange::Delete { playlist: l },
+        ];
+        let expected: Vec<String> = expected.iter().map(|c| format!("{:?} local", c)).collect();
+        assert_eq!(api.calls, expected);
+
+        // nothing reaches api on bad input
         api.calls.clear();
         for bad in [
             "create_playlist",
-            "create_playlist --name x --local",
+            "create_playlist --name x --local --remote",
             "create_playlist --name x --public --private",
             "devices > create_playlist --name x",
             "playlist_add spotify:playlist:p",
             "playlist_add spotify:track:a",
             "now > playlist_add",
-            "now > playlist_remove spotify:playlist:p --local",
+            "now > playlist_remove spotify:playlist:p --local --remote",
             "playlist_dedupe",
             "playlist_delete spotify:playlist:p spotify:album:x",
             "now > playlist_delete spotify:playlist:p",

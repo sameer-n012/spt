@@ -9,11 +9,14 @@ use tokio::sync::{Mutex, RwLock};
 use warp::{Filter, Rejection, Reply};
 
 use crate::server::db::db_manager::DBManager;
+use crate::server::db::playlist_ops::Entry;
 use crate::server::web::playlists;
 use crate::server::web::reccobeats_proxy::ReccoBeatsProxy;
 use crate::server::web::spt_api_proxy::ApiProxy;
 use crate::util::errors::return_response_code;
 use crate::util::errors::ApiError;
+use crate::util::uri_helper::{get_id_from_uri, get_uri_type, playlist_uri, UriType};
+use futures::StreamExt;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 enum RouteType {
@@ -45,7 +48,7 @@ async fn try_db_cache(db_manager: &Arc<DBManager>, endpoint: &str) -> Option<Val
         "albums" => format!("spotify:album:{}", id),
         "tracks" => format!("spotify:track:{}", id),
         "artists" => format!("spotify:artist:{}", id),
-        "playlists" => format!("spotify:playlist:{}", id),
+        "playlists" => playlist_uri(id),
         "episodes" => format!("spotify:episode:{}", id),
         "shows" => format!("spotify:show:{}", id),
         _ => return None,
@@ -171,6 +174,11 @@ async fn all_items(
             Some(album),
         )
     } else {
+        // a playlist with pending local changes is read from DB
+        let uri = playlist_uri(item_id);
+        if let Some(copy) = playlists::local_items(db_manager, &uri).await? {
+            return local_playlist_items(proxy, db_manager, reccobeats, &uri, &copy).await;
+        }
         // also refreshes the playlist's item copy in the DB
         let (entries, _) = playlists::playlist_entries(proxy, db_manager, item_id).await?;
         (format!("playlists/{}/items", item_id), entries, None)
@@ -198,6 +206,64 @@ async fn all_items(
         items.push(item);
     }
     return Ok((StatusCode::OK, serde_json::json!({ "items": items })));
+}
+
+// items of a playlist's DB copy from cache or spotify (4 at a time)
+// an item that can't be fetched is ignored
+async fn local_playlist_items(
+    proxy: &ApiProxy,
+    db_manager: &Arc<DBManager>,
+    reccobeats: &ReccoBeatsProxy,
+    uri: &str,
+    copy: &[Entry],
+) -> Result<(StatusCode, Value), ApiError> {
+    // owned entries: a closure over &Entry is not Send for the warp filter
+    let items: Vec<Value> = futures::stream::iter(copy.to_vec())
+        .map(|entry| copy_entry_item(proxy, db_manager, reccobeats, uri, entry))
+        .buffered(4)
+        .filter_map(|item| async move { item })
+        .collect()
+        .await;
+    return Ok((StatusCode::OK, serde_json::json!({ "items": items })));
+}
+
+async fn copy_entry_item(
+    proxy: &ApiProxy,
+    db_manager: &Arc<DBManager>,
+    reccobeats: &ReccoBeatsProxy,
+    playlist: &str,
+    entry: Entry,
+) -> Option<Value> {
+    let (prefix, typ) = match get_uri_type(&entry.uri) {
+        UriType::Episode => ("episodes", "episode"),
+        _ => ("tracks", "track"),
+    };
+    let id = get_id_from_uri(&entry.uri).unwrap_or_default();
+    let res = cached_or_live(
+        proxy,
+        db_manager,
+        reccobeats,
+        prefix,
+        typ,
+        &id,
+        HashMap::new(),
+    )
+    .await;
+    match res {
+        Ok((StatusCode::OK, mut item)) => {
+            item["added_at"] = serde_json::json!(entry.added_at);
+            return Some(item);
+        }
+        res => {
+            warn!(
+                "Left {} out of {}: lookup failed ({:?}).",
+                entry.uri,
+                playlist,
+                res.map(|r| r.0)
+            );
+            return None;
+        }
+    }
 }
 
 // Builds a GET route for a single-item lookup by Spotify ID, e.g. "api/spt-fwd/tracks/{id}".

@@ -1,3 +1,19 @@
+pub const LOCAL_PLAYLIST_PREFIX: &str = "spt:playlist:";
+
+pub fn is_local_playlist(uri: &str) -> bool {
+    return uri.starts_with(LOCAL_PLAYLIST_PREFIX);
+}
+
+// playlist uri of an id in a route
+// local ids are numbers while spotify ids are 22 base62 characters
+// => an id with only digits is almost certainly local
+pub fn playlist_uri(id: &str) -> String {
+    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+        return format!("{}{}", LOCAL_PLAYLIST_PREFIX, id);
+    }
+    return format!("spotify:playlist:{}", id);
+}
+
 #[derive(Debug)]
 pub enum UriType {
     Track,
@@ -16,7 +32,7 @@ pub fn get_uri_type(uri: &str) -> UriType {
         return UriType::Album;
     } else if uri.starts_with("spotify:artist") {
         return UriType::Artist;
-    } else if uri.starts_with("spotify:playlist") {
+    } else if uri.starts_with("spotify:playlist") || uri.starts_with(LOCAL_PLAYLIST_PREFIX) {
         return UriType::Playlist;
     } else if uri.starts_with("spotify:episode") {
         return UriType::Episode;
@@ -85,6 +101,17 @@ mod tests {
         ));
         assert!(matches!(get_uri_type("spotify:show:1"), UriType::Show));
         assert!(matches!(get_uri_type("track:1"), UriType::Unknown));
+        assert!(matches!(get_uri_type("spt:playlist:3"), UriType::Playlist));
+    }
+
+    #[test]
+    fn local_playlists() {
+        assert_eq!(playlist_uri("12"), "spt:playlist:12");
+        assert_eq!(playlist_uri("37i9dQZF1"), "spotify:playlist:37i9dQZF1");
+        assert_eq!(playlist_uri(""), "spotify:playlist:");
+        assert!(is_local_playlist("spt:playlist:12"));
+        assert!(!is_local_playlist("spotify:playlist:12"));
+        assert_eq!(get_id_from_uri("spt:playlist:12"), Some("12".to_string()));
     }
 
     #[test]

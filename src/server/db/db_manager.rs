@@ -1,6 +1,7 @@
 use crate::server::db::playlist_ops::Entry;
+use crate::server::db::transaction_manager::Transaction;
 use crate::util::errors::DBError;
-use crate::util::uri_helper::{get_id_from_uri, get_uri_type, UriType};
+use crate::util::uri_helper::{get_id_from_uri, get_uri_type, UriType, LOCAL_PLAYLIST_PREFIX};
 use sqlx::Row;
 use std::str::FromStr;
 
@@ -15,6 +16,53 @@ const REPLAY_MAX_MS: i64 = 10000; // same item back below this: replay
 
 // name, description, public, collaborative, snapshot_id, owner id, owner display name
 type PlaylistRow = (String, Option<String>, bool, bool, String, String, String);
+
+type SqliteTx<'a> = sqlx::Transaction<'a, sqlx::Sqlite>;
+
+// replaces the rows of a playlist's item copy
+async fn replace_items(tx: &mut SqliteTx<'_>, uri: &str, items: &[Entry]) -> Result<(), DBError> {
+    sqlx::query("DELETE FROM playlist_items WHERE playlist_uri = $1")
+        .bind(uri)
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| DBError::QueryError)?;
+    for (position, entry) in items.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO playlist_items (playlist_uri, position, item_uri, added_at) \
+                VALUES ($1, $2, $3, $4)",
+        )
+        .bind(uri)
+        .bind(position as i64)
+        .bind(&entry.uri)
+        .bind(&entry.added_at)
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| DBError::QueryError)?;
+    }
+    return Ok(());
+}
+
+// appends a pending change to playlist_transactions
+// returns its id
+async fn log_transaction(
+    tx: &mut SqliteTx<'_>,
+    uri: &str,
+    op: &str,
+    payload: &serde_json::Value,
+) -> Result<i64, DBError> {
+    let res = sqlx::query(
+        "INSERT INTO playlist_transactions (playlist_uri, op, payload, created_at) \
+            VALUES ($1, $2, $3, $4)",
+    )
+    .bind(uri)
+    .bind(op)
+    .bind(payload.to_string())
+    .bind(chrono::Utc::now().timestamp())
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| DBError::QueryError)?;
+    return Ok(res.last_insert_rowid());
+}
 
 fn artist_json(uri: &str, name: &str) -> serde_json::Value {
     return serde_json::json!({
@@ -239,28 +287,111 @@ impl DBManager {
             // playlist not cached, rolled back on drop
             return Err(DBError::QueryError);
         }
-        sqlx::query("DELETE FROM playlist_items WHERE playlist_uri = $1")
-            .bind(uri)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| DBError::QueryError)?;
-        for (position, entry) in items.iter().enumerate() {
-            sqlx::query(
-                "INSERT INTO playlist_items (playlist_uri, position, item_uri, added_at) \
-                    VALUES ($1, $2, $3, $4)",
-            )
-            .bind(uri)
-            .bind(position as i64)
-            .bind(&entry.uri)
-            .bind(&entry.added_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| DBError::QueryError)?;
-        }
+        replace_items(&mut tx, uri, items).await?;
         return tx.commit().await.map_err(|_| DBError::QueryError);
     }
 
-    // removes a playlist and its item copy (after it is deleted on spotify)
+    // a local change in one DB transaction
+    // the log row, and the new item copy if given
+    // the copy keeps its items_snapshot_id (the spotify base of the local changes)
+    pub async fn save_local_change(
+        &self,
+        uri: &str,
+        items: Option<&[Entry]>,
+        op: &str,
+        payload: &serde_json::Value,
+    ) -> Result<(), DBError> {
+        let mut tx = self
+            .connection
+            .as_ref()
+            .unwrap()
+            .begin()
+            .await
+            .map_err(|_| DBError::QueryError)?;
+        if let Some(items) = items {
+            let base: Option<Option<String>> =
+                sqlx::query_scalar("SELECT items_snapshot_id FROM playlists WHERE uri = $1")
+                    .bind(uri)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|_| DBError::QueryError)?;
+            if base.flatten().is_none() {
+                // no copy to change, rolled back on drop
+                return Err(DBError::QueryError);
+            }
+            replace_items(&mut tx, uri, items).await?;
+        }
+        log_transaction(&mut tx, uri, op, payload).await?;
+        return tx.commit().await.map_err(|_| DBError::QueryError);
+    }
+
+    // new local playlist with its items and create row, returns the uri
+    // the uri is spt:playlist:<id of the create row>
+    // snapshot ids are "" since no spotify version
+    pub async fn create_local_playlist(
+        &self,
+        user_id: &str,
+        name: &str,
+        public: bool,
+        items: &[Entry],
+        payload: &serde_json::Value,
+    ) -> Result<String, DBError> {
+        let mut tx = self
+            .connection
+            .as_ref()
+            .unwrap()
+            .begin()
+            .await
+            .map_err(|_| DBError::QueryError)?;
+        let id = log_transaction(&mut tx, "", "create", payload).await?;
+        let uri = format!("{}{}", LOCAL_PLAYLIST_PREFIX, id);
+        sqlx::query("UPDATE playlist_transactions SET playlist_uri = $1 WHERE id = $2")
+            .bind(&uri)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| DBError::QueryError)?;
+        sqlx::query(
+            "INSERT INTO playlists (uri, user_id, name, public, collaborative, snapshot_id, \
+                items_snapshot_id) VALUES ($1, $2, $3, $4, FALSE, '', '')",
+        )
+        .bind(&uri)
+        .bind(user_id)
+        .bind(name)
+        .bind(public)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| DBError::QueryError)?;
+        replace_items(&mut tx, &uri, items).await?;
+        tx.commit().await.map_err(|_| DBError::QueryError)?;
+        return Ok(uri);
+    }
+
+    // changes not pushed yet, oldest first
+    pub async fn pending_transactions(&self, uri: &str) -> Result<Vec<Transaction>, DBError> {
+        let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
+            "SELECT id, op, payload, created_at FROM playlist_transactions \
+                WHERE playlist_uri = $1 AND pushed_at IS NULL ORDER BY id",
+        )
+        .bind(uri)
+        .fetch_all(self.connection.as_ref().unwrap())
+        .await
+        .map_err(|_| DBError::QueryError)?;
+        return rows
+            .into_iter()
+            .map(|(id, op, payload, created_at)| {
+                Ok(Transaction {
+                    id,
+                    op,
+                    payload: serde_json::from_str(&payload).map_err(|_| DBError::QueryError)?,
+                    created_at,
+                })
+            })
+            .collect();
+    }
+
+    // removes a playlist, its item copy and its change log
+    // used when it is deleted on spotify or locally
     pub async fn delete_playlist(&self, uri: &str) -> Result<(), DBError> {
         let mut tx = self
             .connection
@@ -270,6 +401,7 @@ impl DBManager {
             .await
             .map_err(|_| DBError::QueryError)?;
         for query in [
+            "DELETE FROM playlist_transactions WHERE playlist_uri = $1",
             "DELETE FROM playlist_items WHERE playlist_uri = $1",
             "DELETE FROM playlists WHERE uri = $1",
         ] {
@@ -282,7 +414,7 @@ impl DBManager {
         return tx.commit().await.map_err(|_| DBError::QueryError);
     }
 
-    // true when the playlist has --local changes that are not pushed yet
+    // true when the playlist has local changes that are not pushed yet
     pub async fn has_pending_changes(&self, uri: &str) -> Result<bool, DBError> {
         return sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM playlist_transactions \
@@ -1044,6 +1176,96 @@ mod tests {
         db.delete_playlist(uri).await.unwrap();
         assert_eq!(db.get_playlist_items(uri).await.unwrap(), None);
         assert!(db.get_playlist(uri).await.unwrap().is_none());
+
+        db.connection.as_ref().unwrap().close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn local_playlist_changes() {
+        use crate::server::db::transaction_manager::{Change, LocalState, TransactionManager};
+        let path = std::env::temp_dir().join(format!("spt_local_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut db = DBManager::new(path.to_str().unwrap().to_string(), 0);
+        db.setup().await.unwrap();
+        db.save_signed_in_user("acc", "sid", "Me").await.unwrap();
+        let manager = TransactionManager::new(&db);
+        let (a, b) = ("spotify:track:a".to_string(), "spotify:track:b".to_string());
+        let uris = |items: Vec<Entry>| items.into_iter().map(|e| e.uri).collect::<Vec<_>>();
+        async fn ops(db: &DBManager, uri: &str) -> Vec<String> {
+            let pending = db.pending_transactions(uri).await.unwrap();
+            return pending.into_iter().map(|t| t.op).collect();
+        }
+
+        let local = manager
+            .create("acc", "Mix", false, &[a.clone(), b.clone()], "t")
+            .await
+            .unwrap();
+        assert!(local.starts_with("spt:playlist:"));
+        let cached = db.get_playlist(&local).await.unwrap().unwrap();
+        assert_eq!(
+            (cached["name"].clone(), cached["owner"]["id"].clone()),
+            ("Mix".into(), "sid".into())
+        );
+        let copy = db.get_playlist_items(&local).await.unwrap().unwrap();
+        let n = manager
+            .change(&local, copy, &Change::Add(vec![a.clone()]), "t")
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        let copy = db.get_playlist_items(&local).await.unwrap().unwrap();
+        assert_eq!(uris(copy.clone()), [a.clone(), b.clone(), a.clone()]);
+        assert_eq!(manager.state(&local).await.unwrap(), LocalState::Items);
+        assert_eq!(ops(&db, &local).await, ["create", "add"]);
+        let payload = &db.pending_transactions(&local).await.unwrap()[0].payload;
+        assert_eq!(payload["name"], "Mix");
+
+        manager
+            .change(&local, copy, &Change::Delete, "t")
+            .await
+            .unwrap();
+        assert!(db.get_playlist(&local).await.unwrap().is_none());
+        assert_eq!(
+            manager.state(&local).await.unwrap(),
+            LocalState::UnknownLocal
+        );
+        let next = manager.create("acc", "Mix", false, &[], "t").await.unwrap();
+        assert_ne!(next, local);
+
+        let uri = "spotify:playlist:p";
+        let playlist = serde_json::json!({
+            "uri": uri, "name": "P", "public": false, "collaborative": false,
+            "snapshot_id": "s", "owner": {"id": "sid", "display_name": "Me"}
+        });
+        db.cache_item_from_api(uri, &playlist).await.unwrap();
+        let base = [Entry {
+            uri: a.clone(),
+            added_at: None,
+        }];
+        assert!(manager
+            .change(uri, base.to_vec(), &Change::Dedupe, "t")
+            .await
+            .is_err()); // no copy yet: the route copies spotify's items first
+        db.save_playlist_items(uri, &base, "s1").await.unwrap();
+        assert_eq!(manager.state(uri).await.unwrap(), LocalState::None);
+        manager
+            .change(uri, base.to_vec(), &Change::Remove(vec![a.clone()]), "t")
+            .await
+            .unwrap();
+        assert_eq!(db.get_playlist_items(uri).await.unwrap(), Some(vec![]));
+        let snapshot: Option<String> =
+            sqlx::query_scalar("SELECT items_snapshot_id FROM playlists WHERE uri = $1")
+                .bind(uri)
+                .fetch_one(db.connection.as_ref().unwrap())
+                .await
+                .unwrap();
+        assert_eq!(snapshot.as_deref(), Some("s1"));
+        manager
+            .change(uri, vec![], &Change::Delete, "t")
+            .await
+            .unwrap();
+        assert_eq!(manager.state(uri).await.unwrap(), LocalState::Deleted);
+        assert_eq!(ops(&db, uri).await, ["remove", "delete"]);
 
         db.connection.as_ref().unwrap().close().await;
         let _ = std::fs::remove_file(&path);

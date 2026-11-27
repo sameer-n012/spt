@@ -1,9 +1,12 @@
-// playlist changes on spotify (routes under api/spt/playlists), each also applied to the DB
-// copy of the playlist's items. --local changes (DB only) are not built yet.
+// playlist changes (routes under api/spt/playlists)
+// remote: on spotify, then applied to the DB copy of the playlist's items
+// --local: on the DB copy only, logged for push (TransactionManager)
 use crate::server::db::db_manager::DBManager;
 use crate::server::db::playlist_ops::{self, Entry, MAX_ITEMS_PER_REQUEST};
+use crate::server::db::transaction_manager::{Change, LocalState, TransactionManager};
 use crate::server::web::spt_api_proxy::ApiProxy;
-use crate::util::errors::ApiError;
+use crate::util::errors::{ApiError, DBError};
+use crate::util::uri_helper::{is_local_playlist, playlist_uri};
 use futures::{StreamExt, TryStreamExt};
 use log::{error, warn};
 use reqwest::StatusCode;
@@ -96,6 +99,26 @@ pub async fn handle(
     body: &Value,
 ) -> Result<(StatusCode, Value), ApiError> {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if body["local"].as_bool() == Some(true) {
+        let change = match (method, parts.as_slice()) {
+            ("POST", []) => return create_local(proxy, db, body).await,
+            ("POST", [_, "items"]) => Change::Add(non_empty_uris(body)?),
+            ("DELETE", [_, "items"]) => Change::Remove(unique_uris(body)?),
+            ("POST", [_, "dedupe"]) => Change::Dedupe,
+            ("DELETE", [_]) => Change::Delete,
+            _ => return Err(ApiError::ResponseError404),
+        };
+        return change_local(proxy, db, parts[0], &change).await;
+    }
+    // a local playlist is not on spotify
+    // either 409 (push it first), or 404 (doesn't exist)
+    if let Some(id) = parts
+        .first()
+        .filter(|id| is_local_playlist(&playlist_uri(id)))
+    {
+        check_no_pending(db, &playlist_uri(id)).await?;
+        return Err(ApiError::ResponseError404);
+    }
     return match (method, parts.as_slice()) {
         ("POST", []) => create(proxy, db, body).await,
         ("POST", [id, "items"]) => add(proxy, db, id, body).await,
@@ -106,6 +129,94 @@ pub async fn handle(
     };
 }
 
+// body {name, public, uris, local}
+// new playlist in the DB only
+async fn create_local(
+    proxy: &ApiProxy,
+    db: &DBManager,
+    body: &Value,
+) -> Result<(StatusCode, Value), ApiError> {
+    let name = body_name(body)?;
+    let public = body["public"].as_bool().unwrap_or(false);
+    let uris = body_uris(body)?;
+    let owner = proxy
+        .account_id()
+        .await
+        .ok_or(ApiError::ResponseDataError)?;
+    let uri = TransactionManager::new(db)
+        .create(&owner, name, public, &uris, &now())
+        .await
+        .map_err(|e| db_error("create a local playlist", e))?;
+    return Ok((
+        StatusCode::OK,
+        json!({ "uri": uri, "name": name, "public": public, "added": uris.len() }),
+    ));
+}
+
+// applies a change to the DB copy and logs it for push
+// the first local change to a spotify playlist copies its current items first
+// so the copy's items_snapshot_id is the spotify base of the local changes
+async fn change_local(
+    proxy: &ApiProxy,
+    db: &DBManager,
+    id: &str,
+    change: &Change,
+) -> Result<(StatusCode, Value), ApiError> {
+    let uri = playlist_uri(id);
+    let manager = TransactionManager::new(db);
+    let state = manager
+        .state(&uri)
+        .await
+        .map_err(|e| db_error("read pending changes", e))?;
+    let items = match state {
+        LocalState::Deleted | LocalState::UnknownLocal => return Err(ApiError::ResponseError404),
+        LocalState::None if *change == Change::Delete => Vec::new(),
+        LocalState::None => copy_entries(&playlist_entries(proxy, db, id).await?.0),
+        LocalState::Items => pending_copy(db, &uri).await?,
+    };
+    let n = manager
+        .change(&uri, items, change, &now())
+        .await
+        .map_err(|e| db_error("save a local change", e))?;
+    let count = match change {
+        Change::Add(_) => json!({ "added": n }),
+        Change::Remove(uris) => json!({ "removed": uris.len() }),
+        Change::Dedupe => json!({ "removed": n }),
+        Change::Delete => json!({}),
+    };
+    return Ok((StatusCode::OK, count));
+}
+
+// the DB copy to read instead of spotify, see LocalState
+pub async fn local_items(db: &DBManager, uri: &str) -> Result<Option<Vec<Entry>>, ApiError> {
+    let state = TransactionManager::new(db)
+        .state(uri)
+        .await
+        .map_err(|e| db_error("read pending changes", e))?;
+    return match state {
+        LocalState::None => Ok(None), // no pending changes, read spotify
+        LocalState::Deleted | LocalState::UnknownLocal => Err(ApiError::ResponseError404),
+        LocalState::Items => pending_copy(db, uri).await.map(Some),
+    };
+}
+
+// the item copy of a playlist with pending changes
+async fn pending_copy(db: &DBManager, uri: &str) -> Result<Vec<Entry>, ApiError> {
+    return db
+        .get_playlist_items(uri)
+        .await
+        .map_err(|e| db_error("read the item copy", e))?
+        .ok_or_else(|| {
+            error!("{} has pending changes but no item copy.", uri);
+            ApiError::InternalServerError
+        });
+}
+
+fn db_error(what: &str, e: DBError) -> ApiError {
+    error!("Failed to {}: {}.", what, e);
+    return ApiError::InternalServerError;
+}
+
 // body {name, public, uris}
 // new playlist (private unless public is true) with the uris
 async fn create(
@@ -113,10 +224,7 @@ async fn create(
     db: &DBManager,
     body: &Value,
 ) -> Result<(StatusCode, Value), ApiError> {
-    let name = body["name"]
-        .as_str()
-        .filter(|n| !n.trim().is_empty())
-        .ok_or(ApiError::ResponseError400)?;
+    let name = body_name(body)?;
     let public = body["public"].as_bool().unwrap_or(false);
     let uris = body_uris(body)?;
 
@@ -157,10 +265,7 @@ async fn add(
     id: &str,
     body: &Value,
 ) -> Result<(StatusCode, Value), ApiError> {
-    let uris = body_uris(body)?;
-    if uris.is_empty() {
-        return Err(ApiError::ResponseError400);
-    }
+    let uris = non_empty_uris(body)?;
     let uri = playlist_uri(id);
     check_no_pending(db, &uri).await?;
 
@@ -184,12 +289,7 @@ async fn remove(
     id: &str,
     body: &Value,
 ) -> Result<(StatusCode, Value), ApiError> {
-    let mut uris = body_uris(body)?;
-    let mut seen = HashSet::new();
-    uris.retain(|u| seen.insert(u.clone()));
-    if uris.is_empty() {
-        return Err(ApiError::ResponseError400);
-    }
+    let uris = unique_uris(body)?;
     let uri = playlist_uri(id);
     check_no_pending(db, &uri).await?;
 
@@ -233,7 +333,6 @@ async fn dedupe(
 
     let mut snapshot = remove_items(proxy, id, &plan.remove).await?;
     for (position, run) in &plan.insert {
-
         snapshot = add_items(proxy, id, run, Some(*position))
             .await
             .inspect_err(|e| {
@@ -274,13 +373,31 @@ async fn delete(
     return Ok((StatusCode::OK, json!({})));
 }
 
-fn playlist_uri(id: &str) -> String {
-    return format!("spotify:playlist:{}", id);
-}
-
 // spotify timestamp format, 2026-11-22T08:00:00Z
 fn now() -> String {
     return chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+}
+
+fn body_name(body: &Value) -> Result<&str, ApiError> {
+    return body["name"]
+        .as_str()
+        .filter(|n| !n.trim().is_empty())
+        .ok_or(ApiError::ResponseError400);
+}
+
+fn non_empty_uris(body: &Value) -> Result<Vec<String>, ApiError> {
+    let uris = body_uris(body)?;
+    if uris.is_empty() {
+        return Err(ApiError::ResponseError400);
+    }
+    return Ok(uris);
+}
+
+fn unique_uris(body: &Value) -> Result<Vec<String>, ApiError> {
+    let mut uris = non_empty_uris(body)?;
+    let mut seen = HashSet::new();
+    uris.retain(|u| seen.insert(u.clone()));
+    return Ok(uris);
 }
 
 // URIs of a request body

@@ -365,8 +365,10 @@ impl PlayerApi for PlaybackManager<'_> {
         return PlaylistManager::new(self.api_manager).items(uri).await;
     }
 
-    async fn playlist(&mut self, change: &PlaylistChange) -> Result<String, String> {
-        return PlaylistManager::new(self.api_manager).change(change).await;
+    async fn playlist(&mut self, change: &PlaylistChange, local: bool) -> Result<String, String> {
+        return PlaylistManager::new(self.api_manager)
+            .change(change, local)
+            .await;
     }
 
     async fn audio_features(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String> {
