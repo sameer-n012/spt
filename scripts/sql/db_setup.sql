@@ -124,6 +124,7 @@ CREATE TABLE IF NOT EXISTS user_track_episode_analytics (
     FOREIGN KEY (episode_uri) REFERENCES episodes (uri)
 );
 
+-- only keeps the last seen item for playback resume
 CREATE TABLE IF NOT EXISTS play_history (
     user_id TEXT PRIMARY KEY,
     item_uri TEXT NOT NULL,
@@ -131,6 +132,17 @@ CREATE TABLE IF NOT EXISTS play_history (
     position INTEGER NOT NULL, -- position in ms
     FOREIGN KEY (user_id) REFERENCES users (user_id)
 );
+
+CREATE TABLE IF NOT EXISTS plays (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL,
+    item_uri TEXT NOT NULL,
+    kind TEXT NOT NULL, -- play, skip or replay
+    played_at INTEGER NOT NULL, -- unix seconds
+    FOREIGN KEY (user_id) REFERENCES users (user_id)
+);
+
+CREATE INDEX IF NOT EXISTS plays_user_item ON plays (user_id, item_uri);
 
 CREATE TABLE IF NOT EXISTS cached_auth_tokens (
     spotify_client_id TEXT PRIMARY KEY,

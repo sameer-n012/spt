@@ -2,8 +2,11 @@ use crate::server::db::playlist_ops::Entry;
 use crate::server::db::transaction_manager::Transaction;
 use crate::util::errors::DBError;
 use crate::util::uri_helper::{get_id_from_uri, get_uri_type, UriType, LOCAL_PLAYLIST_PREFIX};
+use serde_json::{json, Value};
 use sqlx::Row;
+use std::collections::HashMap;
 use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sqlx::{sqlite::SqliteConnectOptions, SqlitePool};
 
@@ -13,6 +16,21 @@ const DB_SETUP_SQL: &str = include_str!("../../../scripts/sql/db_setup.sql");
 // analytics thresholds (ms), positions come from the 10s now-playing poll
 const SKIP_MAX_MS: i64 = 30000; // left before this: skip, else play
 const REPLAY_MAX_MS: i64 = 10000; // same item back below this: replay
+
+// a listen this old counts half as much for recency
+const RECENCY_HALF_LIFE_SECS: f64 = 30.0 * 24.0 * 3600.0; // 30 days
+
+// sum of 0.5^(age / half-life) over listens (plays + replays)
+pub fn recency(total_listens: i64, last_played: Option<i64>, logged: &[i64], now: i64) -> f64 {
+    let weight = |at: i64| 0.5_f64.powf((now - at).max(0) as f64 / RECENCY_HALF_LIFE_SECS);
+    let unlogged = (total_listens - logged.len() as i64).max(0);
+    let unlogged_at = logged.iter().min().copied().or(last_played);
+    let old = match unlogged_at {
+        Some(at) => unlogged as f64 * weight(at),
+        None => 0.0,
+    };
+    return logged.iter().map(|&at| weight(at)).sum::<f64>() + old;
+}
 
 // name, description, public, collaborative, snapshot_id, owner id, owner display name
 type PlaylistRow = (String, Option<String>, bool, bool, String, String, String);
@@ -1084,7 +1102,66 @@ impl DBManager {
         .await
         .map_err(|_| DBError::QueryError)?;
 
+        sqlx::query(
+            "INSERT INTO plays (user_id, item_uri, kind, played_at) \
+                VALUES ($1, $2, $3, CAST(strftime('%s', 'now') AS INTEGER))",
+        )
+        .bind(user_id)
+        .bind(uri)
+        .bind(counter.trim_end_matches("_count"))
+        .execute(self.connection.as_ref().unwrap())
+        .await
+        .map_err(|_| DBError::QueryError)?;
+
         Ok(())
+    }
+
+    pub async fn play_stats(&self, user_id: &str, uris: &[String]) -> Result<Vec<Value>, DBError> {
+        let uri_list = serde_json::to_string(uris).map_err(|_| DBError::QueryError)?;
+        let counters: Vec<(String, i64, i64, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT uri, play_count, skip_count, replay_count, \
+                CAST(strftime('%s', last_played) AS INTEGER) FROM ( \
+                SELECT track_uri AS uri, play_count, skip_count, replay_count, last_played \
+                    FROM user_track_analytics WHERE user_id = $1 \
+                UNION ALL \
+                SELECT episode_uri AS uri, play_count, skip_count, replay_count, last_played \
+                    FROM user_track_episode_analytics WHERE user_id = $1) \
+                WHERE uri IN (SELECT value FROM json_each($2))",
+        )
+        .bind(user_id)
+        .bind(&uri_list)
+        .fetch_all(self.connection.as_ref().unwrap())
+        .await
+        .map_err(|_| DBError::QueryError)?;
+
+        let listens: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT item_uri, played_at FROM plays \
+                WHERE user_id = $1 AND kind IN ('play', 'replay') \
+                AND item_uri IN (SELECT value FROM json_each($2))",
+        )
+        .bind(user_id)
+        .bind(&uri_list)
+        .fetch_all(self.connection.as_ref().unwrap())
+        .await
+        .map_err(|_| DBError::QueryError)?;
+        let mut listens_by_uri: HashMap<String, Vec<i64>> = HashMap::new();
+        for (uri, played_at) in listens {
+            listens_by_uri.entry(uri).or_default().push(played_at);
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| DBError::QueryError)?
+            .as_secs() as i64;
+        return Ok(counters
+            .into_iter()
+            .map(|(uri, plays, skips, replays, last_played)| {
+                let logged = listens_by_uri.get(&uri).map(Vec::as_slice).unwrap_or(&[]);
+                let recency = recency(plays + replays, last_played, logged, now);
+                json!({"uri": uri, "play_count": plays, "skip_count": skips,
+                    "replay_count": replays, "recency": recency})
+            })
+            .collect());
     }
 
     pub async fn check_item_in_db(&self, uri: &str) -> Result<bool, DBError> {
@@ -1506,6 +1583,23 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn recency_decays_and_fills_unlogged_plays() {
+        let day = 24 * 3600;
+        let now = 100 * day;
+        assert_eq!(recency(0, None, &[], now), 0.0);
+        assert!((recency(1, None, &[now], now) - 1.0).abs() < 1e-9);
+        // one half-life old
+        assert!((recency(1, None, &[now - 30 * day], now) - 0.5).abs() < 1e-9);
+        // 3 plays before the log, last_played today, nothing logged
+        assert!((recency(3, Some(now), &[], now) - 3.0).abs() < 1e-9);
+        // 2 unlogged plays take the weight of the oldest logged one
+        let r = recency(4, Some(now), &[now, now - 30 * day], now);
+        assert!((r - (1.0 + 0.5 + 2.0 * 0.5)).abs() < 1e-9);
+        // fewer counted than logged, no negative part
+        assert!((recency(0, None, &[now], now) - 1.0).abs() < 1e-9);
+    }
+
     #[tokio::test]
     async fn now_playing_counts_play_skip_replay() {
         let path = std::env::temp_dir().join(format!("spt_np_test_{}.db", std::process::id()));
@@ -1527,7 +1621,7 @@ mod tests {
         }
 
         let polls = [
-            ("spotify:track:t1", 0), // first poll: nothing to count
+            ("spotify:track:t1", 0),    // first poll: nothing to count
             ("spotify:track:t1", 40000),
             ("spotify:track:t2", 1000), // t1 left after 30s: play
             ("spotify:track:t2", 20000),
@@ -1549,6 +1643,23 @@ mod tests {
         };
         assert_eq!(counts("spotify:track:t1").await.unwrap(), (1, 0, 0));
         assert_eq!(counts("spotify:track:t2").await.unwrap(), (0, 1, 1));
+
+        let kinds: Vec<(String, String)> =
+            sqlx::query_as("SELECT item_uri, kind FROM plays WHERE user_id = 'acc' ORDER BY id")
+                .fetch_all(db.connection.as_ref().unwrap())
+                .await
+                .unwrap();
+        let kinds: Vec<(&str, &str)> = kinds.iter().map(|(u, k)| (&u[14..], k.as_str())).collect();
+        assert_eq!(kinds, [("t1", "play"), ("t2", "replay"), ("t2", "skip")]);
+
+        // just logged listens weigh ~1, skips don't count, unknown uris are left out
+        let uris = ["t1", "t2", "t3"].map(|id| format!("spotify:track:{}", id));
+        let stats = db.play_stats("acc", &uris).await.unwrap();
+        assert_eq!(stats.len(), 2);
+        for s in &stats {
+            assert!((s["recency"].as_f64().unwrap() - 1.0).abs() < 0.01, "{}", s);
+        }
+        assert!(db.play_stats("other", &uris).await.unwrap().is_empty());
 
         db.connection.as_ref().unwrap().close().await;
         let _ = std::fs::remove_file(&path);

@@ -383,6 +383,10 @@ impl PlayerApi for PlaybackManager<'_> {
             .await;
     }
 
+    async fn play_stats(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String> {
+        return SearchManager::new(self.api_manager).play_stats(uris).await;
+    }
+
     async fn audio_features(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String> {
         return SearchManager::new(self.api_manager)
             .audio_features(uris)

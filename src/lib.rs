@@ -43,6 +43,7 @@ pub mod client {
         pub mod playback_manager;
         pub mod playlist_manager;
         pub mod search_manager;
+        pub mod shuffle;
         pub mod status_manager;
     }
 }

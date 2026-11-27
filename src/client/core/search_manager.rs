@@ -64,6 +64,23 @@ impl<'a> SearchManager<'a> {
         return Ok(found.into_iter().flatten().collect());
     }
 
+    // returns {play_count, skip_count, replay_count, recency}
+    // only returns items with play data
+    pub async fn play_stats(&self, uris: &[String]) -> Result<HashMap<String, Value>, String> {
+        let body = serde_json::json!({ "uris": uris });
+        let (_, json) = self
+            .api_manager
+            .post("api/spt/play-stats", Some(body), None)
+            .await
+            .map_err(|e| format!("Error: couldn't get play stats: {}", e))?;
+        return Ok(json["stats"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| Some((s["uri"].as_str()?.to_string(), s.clone())))
+            .collect());
+    }
+
     pub async fn audio_features(&self, uris: &[String]) -> Result<HashMap<String, Value>, String> {
         let ids: Vec<String> = uris.iter().filter_map(|u| get_id_from_uri(u)).collect();
         let mut result = HashMap::new();

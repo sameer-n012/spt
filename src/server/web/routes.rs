@@ -463,6 +463,70 @@ fn construct_playlist_route(
         )
 }
 
+// POST api/spt/play-stats {"uris": [...]} -> {"stats": [...]}
+fn construct_play_stats_route(
+    api_proxies: Arc<RwLock<HashMap<u64, Arc<ApiProxy>>>>,
+    db_manager: Arc<DBManager>,
+    last_request_time: Arc<Mutex<Instant>>,
+    client_last_activity: Arc<Mutex<HashMap<u64, Instant>>>,
+) -> impl Filter<Extract = (JsonReply,), Error = Rejection> + Clone {
+    warp::path("api")
+        .and(warp::path("spt"))
+        .and(warp::path("play-stats"))
+        .and(warp::path::end())
+        .and(warp::post())
+        .and(warp::query::<HashMap<String, String>>())
+        .and(warp::body::content_length_limit(1024 * 1024))
+        .and(warp::body::json())
+        .and_then(move |mut query: HashMap<String, String>, body: Value| {
+            let last_request_time = Arc::clone(&last_request_time);
+            let api_proxies = Arc::clone(&api_proxies);
+            let db_manager = Arc::clone(&db_manager);
+            let client_last_activity = Arc::clone(&client_last_activity);
+
+            async move {
+                update_last_request_time(&last_request_time).await;
+                let route = "api/spt/play-stats";
+                let proxy = match client_proxy(
+                    &mut query,
+                    route,
+                    &api_proxies,
+                    &client_last_activity,
+                )
+                .await
+                {
+                    Ok(proxy) => proxy,
+                    Err(reply) => return Ok::<_, Rejection>(reply),
+                };
+                let res = play_stats(&proxy, &db_manager, &body).await;
+                Ok::<_, Rejection>(json_reply(res))
+            }
+        })
+}
+
+async fn play_stats(
+    proxy: &ApiProxy,
+    db_manager: &DBManager,
+    body: &Value,
+) -> Result<(StatusCode, Value), ApiError> {
+    let Some(uris) = body["uris"].as_array() else {
+        return Err(ApiError::ResponseError400);
+    };
+    let uris: Vec<String> = uris
+        .iter()
+        .filter_map(|u| u.as_str().map(String::from))
+        .collect();
+    let user_id = proxy
+        .account_id()
+        .await
+        .ok_or(ApiError::ResponseDataError)?;
+    let stats = db_manager
+        .play_stats(&user_id, &uris)
+        .await
+        .map_err(|e| playlists::db_error("play stats", e))?;
+    return Ok((StatusCode::OK, serde_json::json!({ "stats": stats })));
+}
+
 // GET routes (no body)
 fn construct_json_fwd_route_no_body(
     full_route: &str,
@@ -870,6 +934,13 @@ pub fn routes(
             Arc::clone(&api_proxies),
             Arc::clone(&db_manager),
             Arc::clone(&reccobeats),
+            Arc::clone(&last_request_time),
+            Arc::clone(&client_last_activity),
+        ))
+        .unify()
+        .or(construct_play_stats_route(
+            Arc::clone(&api_proxies),
+            Arc::clone(&db_manager),
             Arc::clone(&last_request_time),
             Arc::clone(&client_last_activity),
         ))

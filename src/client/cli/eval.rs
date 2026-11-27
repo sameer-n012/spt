@@ -4,6 +4,7 @@ use crate::client::core::items::{self, Item};
 use crate::client::core::keys::{self, KEYS};
 use crate::client::core::playlist_manager::{PlaylistChange, SyncOp};
 use crate::client::core::search_manager::SEARCH_TYPES;
+use crate::client::core::shuffle;
 use crate::util::uri_helper::{get_uri_type, UriType};
 use log::debug;
 use serde_json::Value;
@@ -31,6 +32,7 @@ const COMMANDS: &[(&str, Kind, &[&str])] = &[
     ("unique", Kind::Transform, &[]),
     ("head", Kind::Transform, &["-n"]),
     ("tail", Kind::Transform, &["-n"]),
+    ("shuffle", Kind::Transform, &["--by"]),
     ("filter", Kind::Transform, &[]), // --<key> for every key in keys::KEYS
     ("queue_add", Kind::Sink, &[]),
     (
@@ -88,6 +90,7 @@ pub trait PlayerApi {
     async fn lookup(&mut self, uri: &str) -> Result<Item, String>; // one track or episode
     async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String>; // playlist or album items ny uri
     async fn audio_features(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String>;
+    async fn play_stats(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String>;
     async fn playlist(&mut self, change: &PlaylistChange, local: bool) -> Result<String, String>;
     async fn sync(&mut self, op: &SyncOp, playlists: Option<&[String]>) -> Result<String, String>;
 }
@@ -218,6 +221,28 @@ async fn run_command<A: PlayerApi>(
                 _ => return Err("Error: search -n takes a number from 1 to 50".to_string()),
             };
             Ok(items::cat(input, api.search(&query, &types, n).await?))
+        }
+        "shuffle" => {
+            let method = shuffle::Method::find(last_value(&values, "--by").unwrap_or("balanced"))?;
+            let all = with_args(api, input, &args).await?;
+            let stats = if method.needs_stats() {
+                let mut uris: Vec<String> = all
+                    .iter()
+                    .filter(|i| i.is_playable())
+                    .map(|i| i.id.clone())
+                    .collect();
+                uris.sort();
+                uris.dedup();
+                api.play_stats(&uris).await?
+            } else {
+                HashMap::new()
+            };
+            Ok(shuffle::shuffle(
+                all,
+                method,
+                &stats,
+                &mut rand::thread_rng(),
+            ))
         }
         "head" | "tail" => {
             let n = match last_value(&values, "-n").map(|n| n.parse::<usize>()) {
@@ -713,6 +738,21 @@ mod tests {
             self.calls.push(format!("expand {}", uri));
             return Ok(vec![track("b"), track("c"), track("a")]);
         }
+        // a has play data, others none
+        async fn play_stats(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String> {
+            self.calls.push(format!("play_stats {}", uris.join(" ")));
+            let a = "spotify:track:a".to_string();
+            return Ok(uris
+                .iter()
+                .filter(|u| **u == a)
+                .map(|u| {
+                    (
+                        u.clone(),
+                        json!({"uri": u, "play_count": 3, "recency": 2.0}),
+                    )
+                })
+                .collect());
+        }
         // a 120 bpm, b 90 bpm, others unknown
         async fn audio_features(
             &mut self,
@@ -1090,6 +1130,48 @@ mod tests {
             assert!(run(&mut api, bad).await.is_err(), "{}", bad);
         }
         assert!(api.calls.iter().all(|c| !c.starts_with("expand")));
+    }
+
+    #[tokio::test]
+    async fn shuffle_command() {
+        let mut api = FakeApi::default();
+        let sorted = |s: Result<String, String>| {
+            let mut ids: Vec<String> = s.unwrap().lines().map(String::from).collect();
+            ids.sort();
+            ids.join(" ").replace("spotify:track:", "")
+        };
+        // recent 4 = a b c a, every method keeps every item
+        for method in [
+            "",
+            "--by uniform",
+            "--by balanced",
+            "--by familiar",
+            "--by fresh",
+        ] {
+            assert_eq!(
+                sorted(run(&mut api, &format!("recent 4 > shuffle {} -i", method)).await),
+                "a a b c",
+                "{}",
+                method
+            );
+        }
+        let stats = "play_stats spotify:track:a spotify:track:b spotify:track:c";
+        assert_eq!(api.calls, [stats, stats, stats, stats]);
+
+        api.calls.clear();
+        assert_eq!(
+            sorted(run(&mut api, "shuffle spotify:playlist:p --by uniform -i").await),
+            "a b c"
+        );
+        assert_eq!(api.calls, ["expand spotify:playlist:p"]);
+
+        api.calls.clear();
+        let err = run(&mut api, "now > shuffle --by random")
+            .await
+            .unwrap_err();
+        assert!(err.contains("balanced"), "{}", err);
+        assert!(run(&mut api, "now > shuffle --by").await.is_err());
+        assert!(api.calls.is_empty());
     }
 
     #[tokio::test]
