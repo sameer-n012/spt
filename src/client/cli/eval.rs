@@ -3,6 +3,7 @@ use crate::client::cli::parser::{CommandNode, Expr, Op};
 use crate::client::core::items::{self, Item};
 use crate::client::core::keys::{self, KEYS};
 use crate::client::core::playlist_manager::{PlaylistChange, SyncOp};
+use crate::client::core::search_manager::SEARCH_TYPES;
 use crate::util::uri_helper::{get_uri_type, UriType};
 use log::debug;
 use serde_json::Value;
@@ -25,8 +26,11 @@ const COMMANDS: &[(&str, Kind, &[&str])] = &[
     ("queue", Kind::Source, &[]),
     ("devices", Kind::Source, &[]),
     ("list", Kind::Source, &[]),
+    ("search", Kind::Source, &["--type", "-n"]),
     ("sort", Kind::Transform, &["--by", "--desc"]),
     ("unique", Kind::Transform, &[]),
+    ("head", Kind::Transform, &["-n"]),
+    ("tail", Kind::Transform, &["-n"]),
     ("filter", Kind::Transform, &[]), // --<key> for every key in keys::KEYS
     ("queue_add", Kind::Sink, &[]),
     (
@@ -80,11 +84,11 @@ pub trait PlayerApi {
     async fn queue_add(&mut self, uris: &[String]) -> Result<String, String>;
     async fn transfer(&mut self, device_id: &str, name: &str) -> Result<String, String>;
     async fn action(&mut self, name: &str, args: &[String]) -> Result<String, String>;
+    async fn search(&mut self, query: &str, types: &[String], n: u8) -> Result<Vec<Item>, String>;
     async fn lookup(&mut self, uri: &str) -> Result<Item, String>; // one track or episode
     async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String>; // playlist or album items ny uri
     async fn audio_features(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String>;
     async fn playlist(&mut self, change: &PlaylistChange, local: bool) -> Result<String, String>;
-    // pending --local changes, playlists None = all
     async fn sync(&mut self, op: &SyncOp, playlists: Option<&[String]>) -> Result<String, String>;
 }
 
@@ -188,9 +192,46 @@ async fn run_command<A: PlayerApi>(
         "queue" => Ok(items::cat(input, api.queue().await?)),
         "devices" => Ok(items::cat(input, api.devices().await?)),
         "list" => with_args(api, input, &args).await,
+        "search" => {
+            // quotes are needed only for words that are operators or flags ("rock and roll")
+            let query = args.join(" ");
+            if query.trim().is_empty() {
+                return Err("Error: search needs text, e.g. search joy division".to_string());
+            }
+            let types: Vec<String> = match last_value(&values, "--type") {
+                None => SEARCH_TYPES.iter().map(|t| t.to_string()).collect(),
+                Some(list) => list.split(',').map(|t| t.trim().to_string()).collect(),
+            };
+            if let Some(bad) = types.iter().find(|t| !SEARCH_TYPES.contains(&t.as_str())) {
+                return Err(format!(
+                    "Error: unknown type `{}`, use {}",
+                    bad,
+                    SEARCH_TYPES.join(", ")
+                ));
+            }
+            let n = match last_value(&values, "-n").map(|n| n.parse::<u8>()) {
+                None => 10,
+                Some(Ok(n)) if (1..=50).contains(&n) => n,
+                _ => return Err("Error: search -n takes a number from 1 to 50".to_string()),
+            };
+            Ok(items::cat(input, api.search(&query, &types, n).await?))
+        }
+        "head" | "tail" => {
+            let n = match last_value(&values, "-n").map(|n| n.parse::<usize>()) {
+                None => 10,
+                Some(Ok(n)) => n,
+                _ => return Err(format!("Error: {} -n takes a number", cmd.name)),
+            };
+            let mut all = with_args(api, input, &args).await?;
+            if cmd.name == "head" {
+                all.truncate(n);
+            } else {
+                all.drain(..all.len().saturating_sub(n));
+            }
+            Ok(all)
+        }
         "sort" => {
-            let by = values.iter().rev().find(|(f, _)| f == "--by");
-            let key = keys::find(by.map(|(_, v)| v.as_str()).unwrap_or("name"))?;
+            let key = keys::find(last_value(&values, "--by").unwrap_or("name"))?;
             let mut all = with_args(api, input, &args).await?;
             if key.needs_features() {
                 add_features(api, &mut all).await?;
@@ -453,7 +494,16 @@ async fn add_features<A: PlayerApi>(api: &mut A, items: &mut [Item]) -> Result<(
 }
 
 fn takes_value(cmd: &CommandNode, flag: &str) -> bool {
-    return flag == "--by" || flag == "--name" || (cmd.name == "filter" && flag.starts_with("--"));
+    return matches!(flag, "--by" | "--name" | "--type" | "-n")
+        || (cmd.name == "filter" && flag.starts_with("--"));
+}
+
+fn last_value<'a>(values: &'a [(String, String)], flag: &str) -> Option<&'a str> {
+    return values
+        .iter()
+        .rev()
+        .find(|(f, _)| f == flag)
+        .map(|(_, v)| v.as_str());
 }
 
 type SplitArgs = (Vec<String>, Vec<(String, String)>);
@@ -532,7 +582,7 @@ fn format_item(item: &Item, format: Format) -> String {
             data["volume_percent"],
             item.id
         ),
-        _ => formatter::print_track_episode_pretty(data, 0),
+        _ => formatter::print_item_pretty(data, 0),
     }
 }
 
@@ -597,6 +647,25 @@ mod tests {
         async fn lookup(&mut self, uri: &str) -> Result<Item, String> {
             let id = uri.strip_prefix("spotify:track:").ok_or("not a track")?;
             return Ok(track(id));
+        }
+        async fn search(
+            &mut self,
+            query: &str,
+            types: &[String],
+            n: u8,
+        ) -> Result<Vec<Item>, String> {
+            self.calls
+                .push(format!("search {} [{}] {}", query, types.join(","), n));
+            let mut found: Vec<Item> = Vec::new();
+            if types.iter().any(|t| t == "track") {
+                found.extend((0..n).map(|i| track(&format!("s{}", i))));
+            }
+            if types.iter().any(|t| t == "album") {
+                let data = json!({"type": "album", "uri": "spotify:album:x", "name": "LP",
+                    "artists": [{"name": "Band"}]});
+                found.push(Item::new("spotify:album:x", Some(data)));
+            }
+            return Ok(found);
         }
         // playlist p = b c a
         async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String> {
@@ -873,6 +942,72 @@ mod tests {
             assert!(run(&mut api, bad).await.is_err(), "{}", bad);
         }
         assert!(api.calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_source() {
+        let mut api = FakeApi::default();
+        assert_eq!(
+            run(&mut api, "search joy division -n 2 --type track,album")
+                .await
+                .unwrap(),
+            "\"S0\" - Album by Artist\n\"S1\" - Album by Artist\n\"LP\" by Band"
+        );
+        assert_eq!(
+            run(&mut api, "now > search --type track -n 1 \"love will\" -i")
+                .await
+                .unwrap(),
+            "spotify:track:a\nspotify:track:s0"
+        );
+        run(&mut api, "search \"x\"").await.unwrap();
+        run(&mut api, "search \"rock and\" roll --type track")
+            .await
+            .unwrap();
+        assert_eq!(
+            api.calls,
+            [
+                "search joy division [track,album] 2",
+                "search love will [track] 1",
+                "search x [track,album,artist,playlist,show,episode] 10",
+                "search rock and roll [track] 10",
+            ]
+        );
+
+        api.calls.clear();
+        for bad in [
+            "search",
+            "search \"\"",
+            "search rock and roll", // `and` is an operator, `roll` no command
+            "search \"x\" --type song",
+            "search \"x\" -n 0",
+            "search \"x\" -n 51",
+            "search \"x\" -n",
+        ] {
+            assert!(run(&mut api, bad).await.is_err(), "{}", bad);
+        }
+        assert!(api.calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn head_tail() {
+        let mut api = FakeApi::default();
+        let ids =
+            |s: Result<String, String>| s.unwrap().replace("spotify:track:", "").replace('\n', " ");
+        // recent 4 = a b c a
+        assert_eq!(ids(run(&mut api, "recent 4 > head -n 2 -i").await), "a b");
+        assert_eq!(ids(run(&mut api, "recent 4 > tail -n 3 -i").await), "b c a");
+        assert_eq!(
+            ids(run(&mut api, "recent 4 > tail -n 9 -i").await),
+            "a b c a"
+        );
+        assert_eq!(ids(run(&mut api, "recent 4 > head -n 0 -i").await), "");
+        assert_eq!(ids(run(&mut api, "recent 4 > head -i").await), "a b c a");
+        assert_eq!(
+            ids(run(&mut api, "now > tail spotify:playlist:p -n 2 -i").await),
+            "c a"
+        );
+        assert!(run(&mut api, "now > head -n x").await.is_err());
+        assert!(run(&mut api, "now > head -n -1").await.is_err());
     }
 
     #[tokio::test]

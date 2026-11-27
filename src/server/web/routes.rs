@@ -742,6 +742,7 @@ pub fn routes(
         "api/spt-fwd/me/player/queue",             // no db stuff
         "api/spt-fwd/me/player/recently-played",   // no db stuff
         "api/spt-fwd/me/player",                   // no db stuff
+        "api/spt-fwd/search",                      // no db stuff
     ];
 
     let initial_route = construct_json_fwd_route(

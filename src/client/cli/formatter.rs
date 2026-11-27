@@ -30,6 +30,35 @@ pub fn print_track_episode_pretty(json: &Value, indent_level: usize) -> String {
     return format!("{}Unknown Item", "\t".repeat(indent_level),);
 }
 
+pub fn print_item_pretty(json: &Value, indent_level: usize) -> String {
+    let by = match json["type"].as_str() {
+        Some("album") => &json["artists"][0]["name"],
+        Some("playlist") => &json["owner"]["display_name"],
+        Some("show") => &json["publisher"],
+        Some("episode") if json["show"].is_null() => {
+            return format!(
+                "{}\"{}\"",
+                "\t".repeat(indent_level),
+                json["name"].as_str().unwrap_or("null")
+            )
+        }
+        Some("artist") => {
+            return format!(
+                "{}{}",
+                "\t".repeat(indent_level),
+                json["name"].as_str().unwrap_or("null")
+            )
+        }
+        _ => return print_track_episode_pretty(json, indent_level),
+    };
+    return format!(
+        "{}\"{}\" by {}",
+        "\t".repeat(indent_level),
+        json["name"].as_str().unwrap_or("null"),
+        by.as_str().unwrap_or("null")
+    );
+}
+
 pub fn print_track(json: &Value, indent_level: usize) -> String {
     print_track_episode(json, indent_level)
 }
@@ -133,6 +162,18 @@ mod tests {
             "\"Ep\" - Show by Pub"
         );
         assert_eq!(print_track_episode_pretty(&json!({}), 0), "Unknown Item");
+        assert_eq!(print_item_pretty(&track(), 0), "\"Song\" - Album by Artist");
+        let album = json!({"type": "album", "name": "LP", "artists": [{"name": "Band"}]});
+        assert_eq!(print_item_pretty(&album, 1), "\t\"LP\" by Band");
+        let playlist = json!({"type": "playlist", "name": "Mix", "owner": {"display_name": "me"}});
+        assert_eq!(print_item_pretty(&playlist, 0), "\"Mix\" by me");
+        let show = json!({"type": "show", "name": "Pod", "publisher": "Pub"});
+        assert_eq!(print_item_pretty(&show, 0), "\"Pod\" by Pub");
+        let artist = json!({"type": "artist", "name": "Band"});
+        assert_eq!(print_item_pretty(&artist, 0), "Band");
+        assert_eq!(print_item_pretty(&episode(), 0), "\"Ep\" - Show by Pub");
+        let bare_episode = json!({"type": "episode", "name": "Ep"});
+        assert_eq!(print_item_pretty(&bare_episode, 0), "\"Ep\"");
         assert_eq!(print_track_episode(&track(), 1), "\tspotify:track:t");
         assert_eq!(print_track_episode(&json!({}), 0), "null");
     }

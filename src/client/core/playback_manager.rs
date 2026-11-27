@@ -361,6 +361,12 @@ impl PlayerApi for PlaybackManager<'_> {
         return SearchManager::new(self.api_manager).lookup(uri).await;
     }
 
+    async fn search(&mut self, query: &str, types: &[String], n: u8) -> Result<Vec<Item>, String> {
+        return SearchManager::new(self.api_manager)
+            .search(query, types, n)
+            .await;
+    }
+
     async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String> {
         return PlaylistManager::new(self.api_manager).items(uri).await;
     }
