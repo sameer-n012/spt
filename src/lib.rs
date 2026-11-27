@@ -5,6 +5,7 @@ pub mod server {
         pub mod routes;
         pub mod server;
         pub mod spt_api_proxy;
+        pub mod sync;
     }
     pub mod db {
         pub mod db_manager;

@@ -31,6 +31,24 @@ impl Change {
         };
     }
 
+    // none for create or a bad row
+    pub fn from_transaction(t: &Transaction) -> Option<Change> {
+        let uris = || -> Option<Vec<String>> {
+            return t.payload["uris"]
+                .as_array()?
+                .iter()
+                .map(|u| u.as_str().map(String::from))
+                .collect();
+        };
+        return match t.op.as_str() {
+            "add" => Some(Change::Add(uris()?)),
+            "remove" => Some(Change::Remove(uris()?)),
+            "dedupe" => Some(Change::Dedupe),
+            "delete" => Some(Change::Delete),
+            _ => None,
+        };
+    }
+
     pub fn payload(&self) -> Value {
         return match self {
             Change::Add(uris) | Change::Remove(uris) => json!({ "uris": uris }),
@@ -171,5 +189,21 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(Change::Delete.payload(), json!({}));
         assert_eq!(Change::Delete.op(), "delete");
+    }
+
+    #[test]
+    fn change_from_row() {
+        for change in [
+            Change::Add(vec!["spotify:track:a".to_string()]),
+            Change::Remove(vec![]),
+            Change::Dedupe,
+            Change::Delete,
+        ] {
+            let mut row = tx(change.op());
+            row.payload = change.payload();
+            assert_eq!(Change::from_transaction(&row), Some(change));
+        }
+        assert_eq!(Change::from_transaction(&tx("create")), None);
+        assert_eq!(Change::from_transaction(&tx("add")), None); // no uris
     }
 }

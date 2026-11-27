@@ -37,6 +37,15 @@ pub fn dedupe(items: &mut Vec<Entry>) -> usize {
     return before - items.len();
 }
 
+// the spotify list after the dedupe_plan ran
+pub fn dedupe_list(uris: &mut Vec<Option<String>>) {
+    let mut seen = std::collections::HashSet::new();
+    uris.retain(|u| match u {
+        Some(u) if !u.starts_with("spotify:local:") => seen.insert(u.clone()),
+        _ => true,
+    });
+}
+
 // how to dedupe on spotify, which can only remove every copy of a uri
 // remove each repeated uri, then insert one copy back at the position of its first copy
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -157,6 +166,9 @@ mod tests {
             }
         }
         assert_eq!(apply(&with_local_repeat, &plan), expected);
+        let mut deduped = with_local_repeat.clone();
+        dedupe_list(&mut deduped);
+        assert_eq!(deduped, expected);
         assert_eq!(dedupe_plan(&[Some("a".to_string())]), DedupePlan::default());
     }
 

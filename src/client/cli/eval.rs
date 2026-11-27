@@ -2,7 +2,7 @@ use crate::client::cli::formatter;
 use crate::client::cli::parser::{CommandNode, Expr, Op};
 use crate::client::core::items::{self, Item};
 use crate::client::core::keys::{self, KEYS};
-use crate::client::core::playlist_manager::PlaylistChange;
+use crate::client::core::playlist_manager::{PlaylistChange, SyncOp};
 use crate::util::uri_helper::{get_uri_type, UriType};
 use log::debug;
 use serde_json::Value;
@@ -44,6 +44,9 @@ const COMMANDS: &[(&str, Kind, &[&str])] = &[
     ("volume", Kind::Action, &[]),
     ("playlist_dedupe", Kind::Action, &["--local", "--remote"]),
     ("playlist_delete", Kind::Action, &["--local", "--remote"]),
+    ("push", Kind::Action, &["--all", "--ours"]),
+    ("pending", Kind::Action, &["--all"]),
+    ("discard", Kind::Action, &["--all"]),
 ];
 
 const OUTPUT_FLAGS: &[&str] = &["-i", "-h", "-l"];
@@ -81,6 +84,8 @@ pub trait PlayerApi {
     async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String>; // playlist or album items ny uri
     async fn audio_features(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String>;
     async fn playlist(&mut self, change: &PlaylistChange, local: bool) -> Result<String, String>;
+    // pending --local changes, playlists None = all
+    async fn sync(&mut self, op: &SyncOp, playlists: Option<&[String]>) -> Result<String, String>;
 }
 
 pub async fn eval<A: PlayerApi>(api: &mut A, expr: &Expr) -> Result<String, String> {
@@ -89,6 +94,9 @@ pub async fn eval<A: PlayerApi>(api: &mut A, expr: &Expr) -> Result<String, Stri
             let (args, _) = split_args(cmd)?;
             if cmd.name.starts_with("playlist_") {
                 return playlist_action(api, cmd, &args).await;
+            }
+            if matches!(cmd.name.as_str(), "push" | "pending" | "discard") {
+                return sync_action(api, cmd, &args).await;
             }
             return api.action(&cmd.name, &args).await;
         }
@@ -304,6 +312,32 @@ async fn playlist_action<A: PlayerApi>(
         messages.push(api.playlist(&change, local).await?);
     }
     return Ok(messages.join("\n"));
+}
+
+// push / pending / discard <playlist uris> | --all
+// --all is required for every playlist, so a bare `discard` can't drop everything
+async fn sync_action<A: PlayerApi>(
+    api: &mut A,
+    cmd: &CommandNode,
+    args: &[String],
+) -> Result<String, String> {
+    let all = has_flag(cmd, "--all");
+    match (all, args.is_empty()) {
+        (false, true) => return Err(format!("Error: {} needs playlist uris or --all", cmd.name)),
+        (true, false) => return Err("Error: use playlist uris or --all, not both".to_string()),
+        _ => {}
+    }
+    if let Some(bad) = args.iter().find(|a| !is_playlist(a)) {
+        return Err(format!("Error: {} is not a playlist uri", bad));
+    }
+    let op = match cmd.name.as_str() {
+        "push" => SyncOp::Push {
+            ours: has_flag(cmd, "--ours"),
+        },
+        "pending" => SyncOp::Pending,
+        _ => SyncOp::Discard,
+    };
+    return api.sync(&op, if all { None } else { Some(args) }).await;
 }
 
 // --local (DB copy only) or --remote (default)
@@ -591,6 +625,44 @@ mod tests {
             self.calls.push(format!("{:?}{}", change, suffix));
             return Ok("changed".to_string());
         }
+        async fn sync(
+            &mut self,
+            op: &SyncOp,
+            playlists: Option<&[String]>,
+        ) -> Result<String, String> {
+            self.calls.push(format!("{:?} {:?}", op, playlists));
+            return Ok("synced".to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn push_pending_discard() {
+        let mut api = FakeApi::default();
+        run(&mut api, "push --all --ours").await.unwrap();
+        run(&mut api, "pending spt:playlist:2 spotify:playlist:p")
+            .await
+            .unwrap();
+        run(&mut api, "discard spt:playlist:2").await.unwrap();
+        assert_eq!(
+            api.calls,
+            [
+                "Push { ours: true } None",
+                "Pending Some([\"spt:playlist:2\", \"spotify:playlist:p\"])",
+                "Discard Some([\"spt:playlist:2\"])",
+            ]
+        );
+
+        api.calls.clear();
+        for bad in [
+            "discard",
+            "push spt:playlist:2 --all",
+            "pending spotify:track:a",
+            "discard --all --ours",
+            "now > push --all",
+        ] {
+            assert!(run(&mut api, bad).await.is_err(), "{}", bad);
+        }
+        assert!(api.calls.is_empty());
     }
 
     async fn run(api: &mut FakeApi, input: &str) -> Result<String, String> {

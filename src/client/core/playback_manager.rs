@@ -1,6 +1,6 @@
 use crate::client::cli::eval::PlayerApi;
 use crate::client::core::items::Item;
-use crate::client::core::playlist_manager::{PlaylistChange, PlaylistManager};
+use crate::client::core::playlist_manager::{PlaylistChange, PlaylistManager, SyncOp};
 use crate::client::core::search_manager::SearchManager;
 use crate::client::local_api_proxy::ApiProxy;
 use crate::util::errors::ApiError;
@@ -363,6 +363,12 @@ impl PlayerApi for PlaybackManager<'_> {
 
     async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String> {
         return PlaylistManager::new(self.api_manager).items(uri).await;
+    }
+
+    async fn sync(&mut self, op: &SyncOp, playlists: Option<&[String]>) -> Result<String, String> {
+        return PlaylistManager::new(self.api_manager)
+            .sync(op, playlists)
+            .await;
     }
 
     async fn playlist(&mut self, change: &PlaylistChange, local: bool) -> Result<String, String> {

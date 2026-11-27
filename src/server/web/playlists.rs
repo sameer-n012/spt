@@ -1,12 +1,10 @@
-// playlist changes (routes under api/spt/playlists)
-// remote: on spotify, then applied to the DB copy of the playlist's items
-// --local: on the DB copy only, logged for push (TransactionManager)
 use crate::server::db::db_manager::DBManager;
 use crate::server::db::playlist_ops::{self, Entry, MAX_ITEMS_PER_REQUEST};
 use crate::server::db::transaction_manager::{Change, LocalState, TransactionManager};
 use crate::server::web::spt_api_proxy::ApiProxy;
+use crate::server::web::sync;
 use crate::util::errors::{ApiError, DBError};
-use crate::util::uri_helper::{is_local_playlist, playlist_uri};
+use crate::util::uri_helper::{get_id_from_uri, is_local_playlist, playlist_uri};
 use futures::{StreamExt, TryStreamExt};
 use log::{error, warn};
 use reqwest::StatusCode;
@@ -47,13 +45,11 @@ pub async fn all_pages(proxy: &ApiProxy, route: &str) -> Result<Vec<Value>, ApiE
         .collect());
 }
 
-// all entries of a playlist, and its snapshot id
-// the playlist is cached and its item copy replaced
-pub async fn playlist_entries(
+// a playlist (cache fields only), all its entries, and its snapshot id
+pub async fn fetch_playlist(
     proxy: &ApiProxy,
-    db: &DBManager,
     id: &str,
-) -> Result<(Vec<Value>, String), ApiError> {
+) -> Result<(Value, Vec<Value>, String), ApiError> {
     let meta_params = HashMap::from([("fields".to_string(), PLAYLIST_FIELDS.to_string())]);
     let meta_route = format!("playlists/{}", id);
     let route = format!("playlists/{}/items", id);
@@ -67,7 +63,17 @@ pub async fn playlist_entries(
         .as_str()
         .ok_or(ApiError::ResponseDataError)?
         .to_string();
+    return Ok((meta, entries, snapshot));
+}
 
+// all entries of a playlist, and its snapshot id
+// the playlist is cached and its item copy replaced
+pub async fn playlist_entries(
+    proxy: &ApiProxy,
+    db: &DBManager,
+    id: &str,
+) -> Result<(Vec<Value>, String), ApiError> {
+    let (meta, entries, snapshot) = fetch_playlist(proxy, id).await?;
     let uri = playlist_uri(id);
     match db.cache_item_from_api(&uri, &meta).await {
         Ok(()) => save_copy(db, &uri, &copy_entries(&entries), &snapshot).await,
@@ -98,7 +104,20 @@ pub async fn handle(
     path: &str,
     body: &Value,
 ) -> Result<(StatusCode, Value), ApiError> {
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    match (method, parts.as_slice()) {
+        ("POST", ["push"]) => return sync::push(proxy, db, body).await,
+        ("POST", ["pending"]) => return sync::pending(db, body).await,
+        ("POST", ["discard"]) => return sync::discard(db, body).await,
+        _ => {}
+    }
+    let resolved = match parts.first() {
+        Some(id) => Some(resolve_id(db, id).await?),
+        None => None,
+    };
+    if let Some(id) = &resolved {
+        parts[0] = id;
+    }
     if body["local"].as_bool() == Some(true) {
         let change = match (method, parts.as_slice()) {
             ("POST", []) => return create_local(proxy, db, body).await,
@@ -212,7 +231,21 @@ async fn pending_copy(db: &DBManager, uri: &str) -> Result<Vec<Entry>, ApiError>
         });
 }
 
-fn db_error(what: &str, e: DBError) -> ApiError {
+pub async fn resolve_id(db: &DBManager, id: &str) -> Result<String, ApiError> {
+    let uri = playlist_uri(id);
+    if !is_local_playlist(&uri) {
+        return Ok(id.to_string());
+    }
+    let target = db
+        .alias_target(&uri)
+        .await
+        .map_err(|e| db_error("read playlist aliases", e))?;
+    return Ok(target
+        .and_then(|t| get_id_from_uri(&t))
+        .unwrap_or(id.to_string()));
+}
+
+pub fn db_error(what: &str, e: DBError) -> ApiError {
     error!("Failed to {}: {}.", what, e);
     return ApiError::InternalServerError;
 }
@@ -316,31 +349,12 @@ async fn dedupe(
     check_no_pending(db, &uri).await?;
 
     let (entries, _) = playlist_entries(proxy, db, id).await?;
-    let uris: Vec<Option<String>> = entries
-        .iter()
-        .map(|e| e["item"]["uri"].as_str().map(String::from))
-        .collect();
-    let plan = playlist_ops::dedupe_plan(&uris);
-    let removed = uris
-        .iter()
-        .flatten()
-        .filter(|u| plan.remove.contains(u))
-        .count()
-        - plan.remove.len();
-    if plan.remove.is_empty() {
+    let mut uris = entry_uris(&entries);
+    let before = uris.len();
+    let snapshot = dedupe_on_spotify(proxy, id, &mut uris).await?;
+    let removed = before - uris.len();
+    if snapshot.is_none() {
         return Ok((StatusCode::OK, json!({ "removed": 0 })));
-    }
-
-    let mut snapshot = remove_items(proxy, id, &plan.remove).await?;
-    for (position, run) in &plan.insert {
-        snapshot = add_items(proxy, id, run, Some(*position))
-            .await
-            .inspect_err(|e| {
-                error!(
-                    "Dedupe of {} removed {:?} but adding them back failed at position {}: {}.",
-                    uri, plan.remove, position, e
-                )
-            })?;
     }
 
     update_copy(db, &uri, snapshot.as_deref(), |items| {
@@ -353,6 +367,39 @@ async fn dedupe(
     ));
 }
 
+pub fn entry_uris(entries: &[Value]) -> Vec<Option<String>> {
+    return entries
+        .iter()
+        .map(|e| e["item"]["uri"].as_str().map(String::from))
+        .collect();
+}
+
+// dedupes the spotify list `uris` and updates it
+// returns the last snapshot id, none when there was nothing to do
+pub async fn dedupe_on_spotify(
+    proxy: &ApiProxy,
+    id: &str,
+    uris: &mut Vec<Option<String>>,
+) -> Result<Option<String>, ApiError> {
+    let plan = playlist_ops::dedupe_plan(uris);
+    if plan.remove.is_empty() {
+        return Ok(None);
+    }
+    let mut snapshot = remove_items(proxy, id, &plan.remove).await?;
+    for (position, run) in &plan.insert {
+        snapshot = add_items(proxy, id, run, Some(*position))
+            .await
+            .inspect_err(|e| {
+                error!(
+                    "Dedupe of {} removed {:?} but adding them back failed at position {}: {}.",
+                    id, plan.remove, position, e
+                )
+            })?;
+    }
+    playlist_ops::dedupe_list(uris);
+    return Ok(snapshot);
+}
+
 // deletes playlist, unfollows if not owned by user, drops local copy
 async fn delete(
     proxy: &ApiProxy,
@@ -362,8 +409,7 @@ async fn delete(
     let uri = playlist_uri(id);
     check_no_pending(db, &uri).await?;
 
-    let params = HashMap::from([("uris".to_string(), uri.clone())]);
-    proxy.delete("me/library", None, Some(params)).await?;
+    unfollow(proxy, &uri).await?;
     if let Err(e) = db.delete_playlist(&uri).await {
         warn!(
             "Failed to remove deleted playlist {} from the DB: {}.",
@@ -373,8 +419,14 @@ async fn delete(
     return Ok((StatusCode::OK, json!({})));
 }
 
+pub async fn unfollow(proxy: &ApiProxy, uri: &str) -> Result<(), ApiError> {
+    let params = HashMap::from([("uris".to_string(), uri.to_string())]);
+    proxy.delete("me/library", None, Some(params)).await?;
+    return Ok(());
+}
+
 // spotify timestamp format, 2026-11-22T08:00:00Z
-fn now() -> String {
+pub fn now() -> String {
     return chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 }
 
@@ -432,7 +484,7 @@ async fn check_no_pending(db: &DBManager, uri: &str) -> Result<(), ApiError> {
 
 // adds items in requests of 100 (at `position` or appended),
 // returns the last snapshot id
-async fn add_items(
+pub async fn add_items(
     proxy: &ApiProxy,
     id: &str,
     uris: &[String],
@@ -453,7 +505,7 @@ async fn add_items(
 
 // removes every copy of each uri in requests of 100,
 // returns the last snapshot id
-async fn remove_items(
+pub async fn remove_items(
     proxy: &ApiProxy,
     id: &str,
     uris: &[String],
@@ -470,7 +522,7 @@ async fn remove_items(
     return Ok(snapshot);
 }
 
-async fn save_copy(db: &DBManager, uri: &str, items: &[Entry], snapshot: &str) {
+pub async fn save_copy(db: &DBManager, uri: &str, items: &[Entry], snapshot: &str) {
     if let Err(e) = db.save_playlist_items(uri, items, snapshot).await {
         warn!("Failed to save the item copy of {}: {}.", uri, e);
     }

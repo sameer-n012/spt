@@ -175,6 +175,7 @@ async fn all_items(
         )
     } else {
         // a playlist with pending local changes is read from DB
+        let item_id = &playlists::resolve_id(db_manager, item_id).await?;
         let uri = playlist_uri(item_id);
         if let Some(copy) = playlists::local_items(db_manager, &uri).await? {
             return local_playlist_items(proxy, db_manager, reccobeats, &uri, &copy).await;

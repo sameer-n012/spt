@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS playlists (
     collaborative BOOLEAN NOT NULL DEFAULT FALSE,
     snapshot_id TEXT NOT NULL,
     items_snapshot_id TEXT, -- snapshot of the rows in playlist_items, NULL = no copy
+    local_uri TEXT, -- spt:playlist:<n> this playlist was pushed from (an alias), or NULL
     FOREIGN KEY (user_id) REFERENCES users (user_id)
 );
 

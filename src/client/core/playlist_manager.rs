@@ -27,6 +27,13 @@ pub enum PlaylistChange {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncOp {
+    Push { ours: bool },
+    Pending,
+    Discard,
+}
+
 #[derive(Debug)]
 pub struct PlaylistManager<'a> {
     api_manager: &'a mut ApiProxy,
@@ -54,6 +61,30 @@ impl<'a> PlaylistManager<'a> {
             .await
             .map_err(|e| format!("Error: couldn't get {}: {}", uri, e))?;
         return Ok(Item::from_array(&json["items"]));
+    }
+
+    // playlists none means every playlist with pending changes
+    pub async fn sync(&self, op: &SyncOp, playlists: Option<&[String]>) -> Result<String, String> {
+        let (path, ours) = match op {
+            SyncOp::Push { ours } => ("push", *ours),
+            SyncOp::Pending => ("pending", false),
+            SyncOp::Discard => ("discard", false),
+        };
+        let mut body = json!({ "ours": ours });
+        if let Some(uris) = playlists {
+            body["uris"] = json!(uris);
+        }
+        let endpoint = format!("api/spt/playlists/{}", path);
+        let (_, json) = self
+            .api_manager
+            .post(&endpoint, Some(body), None)
+            .await
+            .map_err(|e| format!("Error: {} failed: {}", path, e))?;
+        return match op {
+            SyncOp::Push { .. } => push_message(&json),
+            SyncOp::Pending => Ok(pending_message(&json)),
+            SyncOp::Discard => Ok(discard_message(&json)),
+        };
     }
 
     // with local true, server changes only its DB copy and logs the change for push
@@ -137,6 +168,115 @@ fn playlist_id(uri: &str) -> Result<String, String> {
     return get_id_from_uri(uri).ok_or(format!("Error: bad uri {}", uri));
 }
 
+fn changes(n: u64) -> String {
+    return format!("{} change{}", n, if n != 1 { "s" } else { "" });
+}
+
+fn push_message(json: &Value) -> Result<String, String> {
+    let results = json["results"].as_array().cloned().unwrap_or_default();
+    if results.is_empty() {
+        return Ok("Nothing to push.".to_string());
+    }
+    let mut conflict = false;
+    let lines: Vec<String> = results
+        .iter()
+        .map(|r| {
+            let uri = r["uri"].as_str().unwrap_or("?");
+            let (pushed, total) = (
+                r["pushed"].as_u64().unwrap_or(0),
+                r["total"].as_u64().unwrap_or(0),
+            );
+            if let Some(reason) = r["conflict"].as_str() {
+                conflict = true;
+                return format!(
+                    "Error: {}: {}. {} of {} pushed, the rest stay pending.",
+                    uri,
+                    reason,
+                    pushed,
+                    changes(total)
+                );
+            }
+            if total == 0 {
+                return format!("{} has no pending changes.", uri);
+            }
+            if r["deleted"].as_bool() == Some(true) {
+                return format!("Deleted {} on Spotify.", uri);
+            }
+            let target = r["new_uri"].as_str().unwrap_or(uri);
+            let how = if r["replaced"].as_bool() == Some(true) {
+                " (replaced the Spotify list with the local one)"
+            } else if r["merged"].as_bool() == Some(true) {
+                " (merged with remote changes)"
+            } else {
+                ""
+            };
+            let created = match r["new_uri"].as_str() {
+                Some(_) => format!(" (created from {})", uri),
+                None => String::new(),
+            };
+            return format!(
+                "Pushed {} to {}{}{}.",
+                changes(pushed),
+                target,
+                created,
+                how
+            );
+        })
+        .collect();
+    let message = lines.join("\n");
+    return if conflict { Err(message) } else { Ok(message) };
+}
+
+fn pending_message(json: &Value) -> String {
+    let playlists = json["playlists"].as_array().cloned().unwrap_or_default();
+    if playlists.is_empty() {
+        return "No pending changes.".to_string();
+    }
+    return playlists
+        .iter()
+        .map(|p| {
+            let list: Vec<String> = p["changes"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|c| {
+                    let op = c["op"].as_str().unwrap_or("?");
+                    match c["items"].as_u64() {
+                        Some(n) => format!("{} {}", op, count(n as usize)),
+                        None => op.to_string(),
+                    }
+                })
+                .collect();
+            let uri = p["uri"].as_str().unwrap_or("?");
+            let name = match p["name"].as_str() {
+                Some(name) => format!("\"{}\" ({})", name, uri),
+                None => uri.to_string(),
+            };
+            format!("{}: {}", name, list.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+}
+
+fn discard_message(json: &Value) -> String {
+    let discarded = json["discarded"].as_array().cloned().unwrap_or_default();
+    if discarded.is_empty() {
+        return "Nothing to discard.".to_string();
+    }
+    return discarded
+        .iter()
+        .map(|d| {
+            format!(
+                "Discarded {} of {}.",
+                changes(d["changes"].as_u64().unwrap_or(0)),
+                d["uri"].as_str().unwrap_or("?")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+}
+
 fn count(n: usize) -> String {
     return format!("{} item{}", n, if n != 1 { "s" } else { "" });
 }
@@ -174,5 +314,40 @@ mod tests {
         assert!(playlist_id("spotify:album:abc").is_err());
         assert_eq!(count(1), "1 item");
         assert_eq!(count(2), "2 items");
+    }
+
+    #[test]
+    fn sync_messages() {
+        let push = json!({ "results": [
+            { "uri": "spt:playlist:2", "new_uri": "spotify:playlist:x", "pushed": 2, "total": 2 },
+            { "uri": "spotify:playlist:y", "pushed": 1, "total": 1, "merged": true },
+            { "uri": "spotify:playlist:z", "pushed": 1, "total": 1, "deleted": true },
+        ]});
+        assert_eq!(
+            push_message(&push).unwrap(),
+            "Pushed 2 changes to spotify:playlist:x (created from spt:playlist:2).\n\
+             Pushed 1 change to spotify:playlist:y (merged with remote changes).\n\
+             Deleted spotify:playlist:z on Spotify."
+        );
+        let conflict = json!({ "results": [
+            { "uri": "spotify:playlist:y", "pushed": 1, "total": 3, "conflict": "nope" },
+        ]});
+        assert_eq!(
+            push_message(&conflict).unwrap_err(),
+            "Error: spotify:playlist:y: nope. 1 of 3 changes pushed, the rest stay pending."
+        );
+        assert_eq!(push_message(&json!({})).unwrap(), "Nothing to push.");
+
+        let pending = json!({ "playlists": [{ "uri": "spt:playlist:2", "name": "Mix",
+            "changes": [{ "op": "create", "items": 3 }, { "op": "dedupe", "items": null }] }]});
+        assert_eq!(
+            pending_message(&pending),
+            "\"Mix\" (spt:playlist:2): create 3 items, dedupe"
+        );
+        let discard = json!({ "discarded": [{ "uri": "spt:playlist:2", "changes": 1 }] });
+        assert_eq!(
+            discard_message(&discard),
+            "Discarded 1 change of spt:playlist:2."
+        );
     }
 }
