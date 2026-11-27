@@ -34,7 +34,8 @@ pub struct ApiProxy {
     callback_url: String,
     backoff: RwLock<SystemTime>, // time to start api calls again
 
-    user_client_id: u64, // unique client id for each user, each user gets their own ApiProxy
+    // id of this proxy for logs and oauth state
+    user_client_id: u64,
     auth_info: RwLock<AuthInfo>,
     pub cb_auth_notifier: Arc<Notify>,
     auth_lock: Mutex<()>,               // stops concurrent auth/reauth flows
@@ -202,6 +203,10 @@ impl ApiProxy {
     }
 
     // signed-in user's account_id, fetches GET /me and saves the users row on first call
+    pub fn auth_state(&self) -> String {
+        return self.user_client_id.to_string();
+    }
+
     pub async fn account_id(&self) -> Option<String> {
         if let Some(id) = self.account_id.read().await.clone() {
             return Some(id);
@@ -344,7 +349,7 @@ impl ApiProxy {
         let state = self.gen_random_state(64);
         let challenge = self.gen_challenge(&state);
 
-        let sent_state = self.user_client_id.to_string();
+        let sent_state = self.auth_state();
 
         // request parameters
         let params = vec![

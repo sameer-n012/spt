@@ -62,7 +62,14 @@ pub async fn start_server(
     // Shutdown signal - TODO delete
     // let (_, shutdown_rx) = oneshot::channel();
 
+    // one proxy per account
+    // it is shared by every client_id and alive for the whole server run
+    // tokens are cached per app, so today one app = one account
+    let account_proxy = Arc::new(ApiProxy::new(0, Arc::clone(&server_meta.db_manager)));
+    account_proxy.load_cached_auth().await;
+
     let routes = routes::routes(
+        account_proxy,
         Arc::clone(&server_meta.api_proxies),
         Arc::clone(&server_meta.db_manager),
         Arc::clone(&server_meta.reccobeats),
@@ -180,7 +187,8 @@ async fn periodic_update(
     // copy out so the map lock isn't held across api calls (would block /init)
     let proxies: Vec<Arc<ApiProxy>> = api_proxies.read().await.values().cloned().collect();
 
-    // every cli run has its own proxy, poll each account once or plays get counted repeatedly
+    // client_ids share their account's proxy
+    // we must poll each account once or plays get counted repeatedly
     let mut polled = HashSet::new();
     let params = HashMap::from([("additional_types".to_string(), "track,episode".to_string())]);
     for proxy in proxies.iter() {

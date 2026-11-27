@@ -1,7 +1,7 @@
 // use once_cell::sync::OnceCell;
 use crate::util::errors::{self, return_response_code, ApiError};
 use log::{debug, error, info};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
@@ -116,26 +116,27 @@ impl ApiProxy {
         }
     }
 
-    // Method for sending GET requests to the Spotify API
-    pub async fn get(
+    // sends a request to the local server, with our client_id added to the query
+    // GET has no body, the others always send json
+    async fn send(
         &self,
+        method: Method,
         endpoint: &str,
+        body: Option<Value>,
         params: Option<HashMap<String, String>>,
     ) -> Result<(StatusCode, Value), ApiError> {
-        // check if server is up, if not, start it
-        // self.check_server(0).await?;
-
-        if self.client_id.is_none() {
+        let Some(client_id) = self.client_id else {
             return Err(ApiError::InvalidAccessToken);
+        };
+
+        let url = format!("{}/{}", self.base_url, endpoint);
+        let mut q_params = params.unwrap_or_default();
+        q_params.insert("client_id".to_string(), client_id.to_string());
+
+        let mut request = self.client.request(method.clone(), &url).query(&q_params);
+        if method != Method::GET {
+            request = request.json(&body.unwrap_or(json!({})));
         }
-
-        // construct and send request
-        let url = format!("{}/{}", self.base_url, endpoint,);
-
-        let mut q_params = params.clone().unwrap_or_default();
-        q_params.insert("client_id".to_string(), self.client_id.unwrap().to_string());
-
-        let request = self.client.get(&url).query(&q_params);
 
         let response = match request.send().await {
             Ok(res) => res,
@@ -143,168 +144,49 @@ impl ApiProxy {
         };
 
         let status = response.status();
-
-        // match status code
         match status.as_u16() {
-            200 => {
-                let json = match response.json::<Value>().await {
-                    Ok(data) => data,
-                    Err(_) => {
-                        return Err(ApiError::ResponseParseError);
-                    }
-                };
-                return Ok((status, json));
-            }
-            204 => Ok((status, serde_json::json!({}))),
+            200 => match response.json::<Value>().await {
+                Ok(json) => Ok((status, json)),
+                Err(_) => Err(ApiError::ResponseParseError),
+            },
+            204 => Ok((status, json!({}))),
             _ => Err(errors::return_response_error(status)),
         }
     }
 
-    // Method for sending POST requests to the Spotify API
+    pub async fn get(
+        &self,
+        endpoint: &str,
+        params: Option<HashMap<String, String>>,
+    ) -> Result<(StatusCode, Value), ApiError> {
+        return self.send(Method::GET, endpoint, None, params).await;
+    }
+
     pub async fn post(
         &self,
         endpoint: &str,
         body: Option<Value>,
         params: Option<HashMap<String, String>>,
     ) -> Result<(StatusCode, Value), ApiError> {
-        // check if server is up, if not, start it
-        // self.check_server(0).await?;
-
-        if self.client_id.is_none() {
-            return Err(ApiError::InvalidAccessToken);
-        }
-
-        // construct and send request
-        let url = format!("{}/{}", self.base_url, endpoint);
-
-        let mut q_params = params.clone().unwrap_or_default();
-        q_params.insert("client_id".to_string(), self.client_id.unwrap().to_string());
-
-        let request = self
-            .client
-            .post(&url)
-            .query(&q_params)
-            .json(&body.unwrap_or(json!({})));
-
-        let response = match request.send().await {
-            Ok(res) => res,
-            Err(_) => return Err(ApiError::RequestError),
-        };
-
-        let status = response.status();
-
-        // match status code
-        match status.as_u16() {
-            200 => {
-                let json = match response.json::<Value>().await {
-                    Ok(data) => data,
-                    Err(_) => {
-                        return Err(ApiError::ResponseParseError);
-                    }
-                };
-                return Ok((status, json));
-            }
-            204 => Ok((status, serde_json::json!({}))),
-            _ => Err(errors::return_response_error(status)),
-        }
+        return self.send(Method::POST, endpoint, body, params).await;
     }
 
-    // Method for sending PUT requests to the Spotify API
     pub async fn put(
         &self,
         endpoint: &str,
         body: Option<Value>,
         params: Option<HashMap<String, String>>,
     ) -> Result<(StatusCode, Value), ApiError> {
-        // check if server is up, if not, start it
-        // self.check_server(0).await?;
-
-        if self.client_id.is_none() {
-            return Err(ApiError::InvalidAccessToken);
-        }
-
-        // construct and send request
-        let url = format!("{}/{}", self.base_url, endpoint);
-
-        let mut q_params = params.clone().unwrap_or_default();
-        q_params.insert("client_id".to_string(), self.client_id.unwrap().to_string());
-
-        let request = self
-            .client
-            .put(&url)
-            .query(&q_params)
-            .json(&body.unwrap_or(json!({})));
-
-        let response = match request.send().await {
-            Ok(res) => res,
-            Err(_) => return Err(ApiError::RequestError),
-        };
-
-        let status = response.status();
-
-        // match status code
-        match status.as_u16() {
-            200 => {
-                let json = match response.json::<Value>().await {
-                    Ok(data) => data,
-                    Err(_) => {
-                        return Err(ApiError::ResponseParseError);
-                    }
-                };
-                return Ok((status, json));
-            }
-            204 => Ok((status, serde_json::json!({}))),
-            _ => Err(errors::return_response_error(status)),
-        }
+        return self.send(Method::PUT, endpoint, body, params).await;
     }
 
-    // Method for sending DELETE requests to the Spotify API
     pub async fn delete(
         &self,
         endpoint: &str,
         body: Option<Value>,
         params: Option<HashMap<String, String>>,
     ) -> Result<(StatusCode, Value), ApiError> {
-        // check if server is up, if not, start it
-        // self.check_server(0).await?;
-
-        if self.client_id.is_none() {
-            return Err(ApiError::InvalidAccessToken);
-        }
-
-        // construct and send request
-        let url = format!("{}/{}", self.base_url, endpoint);
-
-        let mut q_params = params.clone().unwrap_or_default();
-        q_params.insert("client_id".to_string(), self.client_id.unwrap().to_string());
-
-        let request = self
-            .client
-            .delete(&url)
-            .query(&q_params)
-            .json(&body.unwrap_or(json!({})));
-
-        let response = match request.send().await {
-            Ok(res) => res,
-            Err(_) => return Err(ApiError::RequestError),
-        };
-
-        let status = response.status();
-
-        // match status code
-        match status.as_u16() {
-            200 => {
-                let json = match response.json::<Value>().await {
-                    Ok(data) => data,
-                    Err(_) => {
-                        return Err(ApiError::ResponseParseError);
-                    }
-                };
-                return Ok((status, json));
-            }
-            204 => Ok((status, serde_json::json!({}))),
-            _ => Err(errors::return_response_error(status)),
-        }
+        return self.send(Method::DELETE, endpoint, body, params).await;
     }
 
     // Example method to get devices (for demonstration purposes)

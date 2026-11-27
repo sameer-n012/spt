@@ -735,6 +735,7 @@ fn construct_json_fwd_route(
 }
 
 pub fn routes(
+    account_proxy: Arc<ApiProxy>,
     api_proxies: Arc<RwLock<HashMap<u64, Arc<ApiProxy>>>>,
     db_manager: Arc<DBManager>,
     reccobeats: Arc<ReccoBeatsProxy>,
@@ -912,7 +913,7 @@ pub fn routes(
         let api_proxies = Arc::clone(&api_proxies);
         let next_client_id = Arc::clone(&next_client_id);
         let client_last_activity = Arc::clone(&client_last_activity);
-        let db_manager = Arc::clone(&db_manager);
+        let account_proxy = Arc::clone(&account_proxy);
 
         move || {
             info!("Received call to route /init.",);
@@ -921,7 +922,7 @@ pub fn routes(
             let api_proxies = Arc::clone(&api_proxies);
             let next_client_id = Arc::clone(&next_client_id);
             let client_last_activity = Arc::clone(&client_last_activity);
-            let db_manager = Arc::clone(&db_manager);
+            let account_proxy = Arc::clone(&account_proxy);
 
             async move {
                 update_last_request_time(&last_request_time).await;
@@ -932,13 +933,9 @@ pub fn routes(
                 *next_client_id_g += 1;
 
                 {
-                    let proxy = ApiProxy::new(client_id_val, Arc::clone(&db_manager));
-
-                    // restore a cached refresh/access token from a previous run
-                    proxy.load_cached_auth().await;
-
+                    // every client_id shares the account's proxy
                     let mut api_proxies = api_proxies.write().await;
-                    api_proxies.insert(client_id_val, Arc::new(proxy));
+                    api_proxies.insert(client_id_val, account_proxy);
 
                     debug!("Added client_id {} to API proxy map.", client_id_val);
                 }
@@ -958,64 +955,36 @@ pub fn routes(
         .and(warp::path::end())
         .and(warp::query::<std::collections::HashMap<String, String>>())
         .and_then({
-            let api_proxies = Arc::clone(&api_proxies);
             let last_request_time = Arc::clone(&last_request_time);
-            let client_last_activity = Arc::clone(&client_last_activity);
 
             move |query: std::collections::HashMap<String, String>| {
                 let last_request_time = Arc::clone(&last_request_time);
-                let api_proxies = Arc::clone(&api_proxies);
-                let client_last_activity = Arc::clone(&client_last_activity);
+                let proxy = Arc::clone(&account_proxy);
 
                 async move {
                     update_last_request_time(&last_request_time).await;
 
-                    let client_id = query.get("state").and_then(|s| s.parse::<u64>().ok());
-                    if client_id.is_none() {
-                        error!("Received call to route /auth/cb without client_id.");
+                    // proxy state, not a client_id
+                    let state = query.get("state");
+                    if state != Some(&proxy.auth_state()) {
+                        error!("Received call to route /auth/cb with state {:?}.", state);
                         return Ok::<_, warp::Rejection>(warp::reply::html(
                             "Sorry, something went wrong.",
                         ));
                     }
 
-                    info!(
-                        "Received call to route /auth/cb with client_id {}.",
-                        client_id.unwrap()
-                    );
-
-                    {
-                        let mut activity_map = client_last_activity.lock().await;
-                        activity_map.insert(client_id.unwrap(), Instant::now());
-                    }
-
-                    let proxy = {
-                        let api_proxies = api_proxies.read().await;
-                        if let Some(p) = api_proxies.get(&client_id.unwrap()) {
-                            Arc::clone(p)
-                        } else {
-                            error!("No proxy found for client_id {}.", client_id.unwrap());
-                            return Ok::<_, warp::Rejection>(warp::reply::html(
-                                "Sorry, something went wrong.",
-                            ));
-                        }
-                    };
+                    info!("Received call to route /auth/cb.");
 
                     if let Some(code) = query.get("code") {
                         proxy.set_cb_auth_code(code.to_owned()).await;
                     } else {
-                        error!(
-                            "No callback authorization code found for client_id {}.",
-                            client_id.unwrap()
-                        );
+                        error!("No callback authorization code found.");
                         return Ok::<_, warp::Rejection>(warp::reply::html(
                             "Sorry, something went wrong.",
                         ));
                     }
 
-                    info!(
-                        "Set callback authorization code for client_id {}.",
-                        client_id.unwrap()
-                    );
+                    info!("Set callback authorization code.");
 
                     return Ok::<_, warp::Rejection>(warp::reply::html(
                         "Authorization received. You may close this tab.",
