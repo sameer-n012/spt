@@ -44,6 +44,7 @@ pub mod client {
         pub mod playlist_manager;
         pub mod search_manager;
         pub mod shuffle;
+        pub mod similarity;
         pub mod status_manager;
     }
 }

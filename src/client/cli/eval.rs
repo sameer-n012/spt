@@ -5,6 +5,7 @@ use crate::client::core::keys::{self, KEYS};
 use crate::client::core::playlist_manager::{PlaylistChange, SyncOp};
 use crate::client::core::search_manager::SEARCH_TYPES;
 use crate::client::core::shuffle;
+use crate::client::core::similarity;
 use crate::util::uri_helper::{get_uri_type, UriType};
 use log::debug;
 use serde_json::Value;
@@ -33,6 +34,7 @@ const COMMANDS: &[(&str, Kind, &[&str])] = &[
     ("head", Kind::Transform, &["-n"]),
     ("tail", Kind::Transform, &["-n"]),
     ("shuffle", Kind::Transform, &["--by"]),
+    ("closest", Kind::Transform, &["--focus", "--skip-missing"]),
     ("filter", Kind::Transform, &[]), // --<key> for every key in keys::KEYS
     ("queue_add", Kind::Sink, &[]),
     (
@@ -43,6 +45,12 @@ const COMMANDS: &[(&str, Kind, &[&str])] = &[
     ("playlist_add", Kind::Sink, &["--local", "--remote"]),
     ("playlist_remove", Kind::Sink, &["--local", "--remote"]),
     ("device", Kind::Sink, &[]),
+    ("info", Kind::Sink, &["--features"]),
+    (
+        "similarity",
+        Kind::Sink,
+        &["--focus", "--missing", "--skip-missing"],
+    ),
     ("play", Kind::Action, &[]),
     ("pause", Kind::Action, &[]),
     ("next", Kind::Action, &[]),
@@ -87,7 +95,7 @@ pub trait PlayerApi {
     async fn transfer(&mut self, device_id: &str, name: &str) -> Result<String, String>;
     async fn action(&mut self, name: &str, args: &[String]) -> Result<String, String>;
     async fn search(&mut self, query: &str, types: &[String], n: u8) -> Result<Vec<Item>, String>;
-    async fn lookup(&mut self, uri: &str) -> Result<Item, String>; // one track or episode
+    async fn lookup(&mut self, uri: &str) -> Result<Item, String>; // one item of any spotify type
     async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String>; // playlist or album items ny uri
     async fn audio_features(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String>;
     async fn play_stats(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String>;
@@ -222,6 +230,11 @@ async fn run_command<A: PlayerApi>(
             };
             Ok(items::cat(input, api.search(&query, &types, n).await?))
         }
+        "closest" => closest(api, cmd, input, &args, &values).await,
+        "similarity" => {
+            messages.push(similarity_message(api, cmd, &input, &args, &values).await?);
+            Ok(input)
+        }
         "shuffle" => {
             let method = shuffle::Method::find(last_value(&values, "--by").unwrap_or("balanced"))?;
             let all = with_args(api, input, &args).await?;
@@ -341,6 +354,31 @@ async fn run_command<A: PlayerApi>(
             messages.push(api.playlist(&change, local).await?);
             Ok(all)
         }
+        "info" => {
+            // items are looked up, no expansion
+            let mut all = input;
+            all.extend(args.iter().map(|uri| Item::new(uri, None)));
+            for item in all.iter_mut().filter(|i| i.data.is_none()) {
+                *item = api.lookup(&item.id).await?;
+            }
+            let features = has_flag(cmd, "--features");
+            if features {
+                add_features(api, &mut all).await?;
+            }
+            let blocks: Vec<String> = all
+                .iter()
+                .map(|item| match &item.data {
+                    Some(data) if !item.is_device() => formatter::print_item_info(data, features),
+                    _ => format_item(item, Format::Long),
+                })
+                .collect();
+            messages.push(if blocks.is_empty() {
+                "No items.".to_string()
+            } else {
+                blocks.join("\n\n")
+            });
+            Ok(all)
+        }
         "device" => {
             let (id, name) = if args.is_empty() {
                 let Some(device) = input.iter().find(|i| i.is_device()) else {
@@ -355,6 +393,122 @@ async fn run_command<A: PlayerApi>(
         }
         _ => Err(format!("Error: unknown command `{}`", cmd.name)),
     }
+}
+
+// focus=1: regular mean,
+// focus>1: closer to the best match
+fn focus(values: &[(String, String)]) -> Result<f64, String> {
+    return match last_value(values, "--focus").map(|p| p.parse::<f64>()) {
+        None => Ok(1.0),
+        Some(Ok(p)) if p.is_finite() && p >= 1.0 => Ok(p),
+        _ => Err("Error: --focus takes a number of 1 or more".to_string()),
+    };
+}
+
+async fn tracks_with_features<A: PlayerApi>(
+    api: &mut A,
+    items: Vec<Item>,
+    skip_missing: bool,
+) -> Result<Vec<Item>, String> {
+    let all = resolve(api, items).await?;
+    let mut tracks: Vec<Item> = expand_containers(api, all)
+        .await?
+        .into_iter()
+        .filter(similarity::is_track)
+        .collect();
+    add_features(api, &mut tracks).await?;
+    if skip_missing {
+        tracks.retain(similarity::has_features);
+    }
+    return Ok(tracks);
+}
+
+fn data_of(items: &[Item]) -> Vec<&Value> {
+    return items.iter().filter_map(|i| i.data.as_ref()).collect();
+}
+
+// input sorted by similarity to the reference tracks, highest first
+// items with none are last
+async fn closest<A: PlayerApi>(
+    api: &mut A,
+    cmd: &CommandNode,
+    input: Vec<Item>,
+    args: &[String],
+    values: &[(String, String)],
+) -> Result<Vec<Item>, String> {
+    let focus = focus(values)?;
+    let skip = has_flag(cmd, "--skip-missing");
+    let reference = args.iter().map(|uri| Item::new(uri, None)).collect();
+    let reference = tracks_with_features(api, reference, skip).await?;
+    if reference.is_empty() {
+        return Err(
+            "Error: closest needs reference tracks, e.g. closest spotify:playlist:…".to_string(),
+        );
+    }
+    let mut all = resolve(api, input).await?;
+    add_features(api, &mut all).await?;
+    if skip {
+        all.retain(|i| !similarity::is_track(i) || similarity::has_features(i));
+    }
+    let refs = data_of(&reference);
+    for item in all.iter_mut().filter(|i| similarity::is_track(i)) {
+        if let Some(data) = item.data.as_mut() {
+            if let Some(score) = similarity::closeness(data, &refs, focus) {
+                data["similarity"] = Value::from(score);
+            }
+        }
+    }
+    let key = keys::find("similarity")?;
+    all.sort_by(|a, b| key.compare(a, b, true));
+    return Ok(all);
+}
+
+async fn similarity_message<A: PlayerApi>(
+    api: &mut A,
+    cmd: &CommandNode,
+    input: &[Item],
+    args: &[String],
+    values: &[(String, String)],
+) -> Result<String, String> {
+    let focus = focus(values)?;
+    let skip = has_flag(cmd, "--skip-missing");
+    let to_items = |uris: &[String]| uris.iter().map(|uri| Item::new(uri, None)).collect();
+    let (left, right): (Vec<Item>, Vec<Item>) = match args.split_first() {
+        _ if !input.is_empty() => (input.to_vec(), to_items(args)),
+        Some((first, rest)) => (to_items(std::slice::from_ref(first)), to_items(rest)),
+        None => (Vec::new(), Vec::new()),
+    };
+    if right.is_empty() {
+        return Err("Error: similarity needs two sides, e.g. similarity <uri> <uri>".to_string());
+    }
+    let left = tracks_with_features(api, left, false).await?;
+    let right = tracks_with_features(api, right, false).await?;
+    let total = left.len() + right.len();
+    let missing = left
+        .iter()
+        .chain(&right)
+        .filter(|i| !similarity::has_features(i))
+        .count();
+    let keep = |items: Vec<Item>| -> Vec<Item> {
+        items
+            .into_iter()
+            .filter(|i| !skip || similarity::has_features(i))
+            .collect()
+    };
+    let (left, right) = (keep(left), keep(right));
+    let score = similarity::similarity(&data_of(&left), &data_of(&right), focus)
+        .ok_or("Error: similarity needs tracks on both sides".to_string())?;
+
+    let mut message = format!("{:.3}", score);
+    if has_flag(cmd, "--missing") {
+        let what = if skip {
+            "skipped, no audio features"
+        } else {
+            "without audio features"
+        };
+        message.push_str(&format!(" ({} of {} tracks {})", missing, total, what));
+    }
+    return Ok(message);
 }
 
 // playlist_dedupe / playlist_delete <playlist uris>, stops at the first error
@@ -556,7 +710,7 @@ async fn add_features<A: PlayerApi>(api: &mut A, items: &mut [Item]) -> Result<(
 }
 
 fn takes_value(cmd: &CommandNode, flag: &str) -> bool {
-    return matches!(flag, "--by" | "--name" | "--type" | "-n")
+    return matches!(flag, "--by" | "--name" | "--type" | "-n" | "--focus")
         || (cmd.name == "filter" && flag.starts_with("--"));
 }
 
@@ -643,6 +797,11 @@ fn format_item(item: &Item, format: Format) -> String {
             },
             data["volume_percent"],
             item.id
+        ),
+        Format::Long if data["similarity"].is_number() => format!(
+            "{} ({:.3})",
+            formatter::print_item_pretty(data, 0),
+            data["similarity"].as_f64().unwrap_or(0.0)
         ),
         _ => formatter::print_item_pretty(data, 0),
     }
@@ -1130,6 +1289,149 @@ mod tests {
             assert!(run(&mut api, bad).await.is_err(), "{}", bad);
         }
         assert!(api.calls.iter().all(|c| !c.starts_with("expand")));
+    }
+
+    #[tokio::test]
+    async fn info_command() {
+        let mut api = FakeApi::default();
+        assert_eq!(
+            run(&mut api, "info spotify:track:a").await.unwrap(),
+            "\"A\" - Album by Artist\n  uri: spotify:track:a\n  artists: Artist\n  album: Album"
+        );
+        let out = run(&mut api, "recent 2 > info --features").await.unwrap();
+        let blocks: Vec<&str> = out.split("\n\n").collect();
+        assert_eq!(blocks.len(), 2);
+        assert!(
+            blocks[0].ends_with("  audio features: tempo 120.0 bpm"),
+            "{}",
+            out
+        );
+        assert!(
+            blocks[1].ends_with("  audio features: tempo 90.0 bpm"),
+            "{}",
+            out
+        );
+        api.calls.clear();
+        assert!(run(&mut api, "info spotify:playlist:p").await.is_err());
+        assert!(api.calls.iter().all(|c| !c.starts_with("expand")));
+        assert!(run(&mut api, "devices > info")
+            .await
+            .unwrap()
+            .starts_with("Living Room (Computer, active, 40%, device:d1)\n\nPhone"));
+        assert_eq!(
+            run(&mut api, "recent 2 > info > list -i").await.unwrap(),
+            "spotify:track:a\nspotify:track:b"
+        );
+    }
+
+    #[tokio::test]
+    async fn closest_command() {
+        let mut api = FakeApi::default();
+        let ids =
+            |s: Result<String, String>| s.unwrap().replace("spotify:track:", "").replace('\n', " ");
+        let p = "list spotify:playlist:p"; // b c a
+        assert_eq!(
+            ids(run(
+                &mut api,
+                &format!("{} > closest spotify:track:a --skip-missing -i", p)
+            )
+            .await),
+            "a b"
+        );
+        assert_eq!(
+            ids(run(&mut api, &format!("{} > closest spotify:track:a -i", p)).await),
+            "c a b"
+        );
+        let long = run(
+            &mut api,
+            &format!("{} > closest spotify:track:a --skip-missing -l", p),
+        )
+        .await
+        .unwrap();
+        assert!(
+            long.lines().next().unwrap().ends_with("(1.000)"),
+            "{}",
+            long
+        );
+        assert_eq!(
+            ids(run(
+                &mut api,
+                "search x --type track,album -n 1 > closest spotify:track:a -i"
+            )
+            .await),
+            "s0 spotify:album:x"
+        );
+        assert_eq!(
+            ids(run(
+                &mut api,
+                &format!(
+                    "{} > closest spotify:track:a > filter --similarity 0.9.. -i",
+                    p
+                )
+            )
+            .await),
+            "c a"
+        );
+        for bad in [
+            "now > closest",
+            "now > closest spotify:track:a --focus 0.5",
+            "now > closest spotify:track:c --skip-missing",
+        ] {
+            assert!(run(&mut api, bad).await.is_err(), "{}", bad);
+        }
+    }
+
+    #[tokio::test]
+    async fn similarity_command() {
+        let mut api = FakeApi::default();
+        let (a, b, c) = ("spotify:track:a", "spotify:track:b", "spotify:track:c");
+        let sim = |s: &str| format!("similarity {}", s);
+        assert_eq!(
+            run(&mut api, &sim(&format!("{} {}", a, a))).await.unwrap(),
+            "1.000"
+        );
+        assert_eq!(
+            run(&mut api, &sim(&format!("{} {} --missing", a, b)))
+                .await
+                .unwrap(),
+            "0.786 (0 of 2 tracks without audio features)"
+        );
+        assert_eq!(
+            run(&mut api, &format!("recent 2 > {} --missing", sim(c)))
+                .await
+                .unwrap(),
+            "1.000 (1 of 3 tracks without audio features)"
+        );
+        let ab = 0.08 * 0.25 / 0.28 + 0.2 / 0.28;
+        assert_eq!(
+            run(&mut api, &format!("recent 2 > {} {}", sim(a), b))
+                .await
+                .unwrap(),
+            format!("{:.3}", (2.0 + 2.0 * ab) / 4.0)
+        );
+        assert_eq!(
+            run(&mut api, &format!("recent 2 > {} > list -i", sim(a)))
+                .await
+                .unwrap(),
+            "spotify:track:a\nspotify:track:b"
+        );
+        assert_eq!(
+            run(
+                &mut api,
+                "search x --type track,album -n 1 > similarity spotify:track:s0"
+            )
+            .await
+            .unwrap(),
+            "1.000"
+        );
+        for bad in [
+            "similarity spotify:track:a".to_string(),
+            "now > similarity".to_string(),
+            format!("recent 2 > {} --skip-missing", sim(c)),
+            format!("{} {} --focus x", sim(a), b),
+        ] {
+            assert!(run(&mut api, &bad).await.is_err(), "{}", bad);
+        }
     }
 
     #[tokio::test]

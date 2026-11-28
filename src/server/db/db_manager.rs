@@ -1621,7 +1621,7 @@ mod tests {
         }
 
         let polls = [
-            ("spotify:track:t1", 0),    // first poll: nothing to count
+            ("spotify:track:t1", 0), // first poll: nothing to count
             ("spotify:track:t1", 40000),
             ("spotify:track:t2", 1000), // t1 left after 30s: play
             ("spotify:track:t2", 20000),

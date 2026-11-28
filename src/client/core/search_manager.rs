@@ -22,11 +22,16 @@ impl<'a> SearchManager<'a> {
 
     pub async fn lookup(&self, uri: &str) -> Result<Item, String> {
         let id = get_id_from_uri(uri).ok_or(format!("Error: bad uri {}", uri))?;
-        let endpoint = match get_uri_type(uri) {
-            UriType::Track => format!("api/spt-fwd/tracks/{}", id),
-            UriType::Episode => format!("api/spt-fwd/episodes/{}", id),
-            _ => return Err(format!("Error: can't look up {}", uri)),
+        let prefix = match get_uri_type(uri) {
+            UriType::Track => "tracks",
+            UriType::Episode => "episodes",
+            UriType::Album => "albums",
+            UriType::Artist => "artists",
+            UriType::Playlist => "playlists",
+            UriType::Show => "shows",
+            UriType::Unknown => return Err(format!("Error: can't look up {}", uri)),
         };
+        let endpoint = format!("api/spt-fwd/{}/{}", prefix, id);
         let (_, json) = self
             .api_manager
             .get(&endpoint, None)

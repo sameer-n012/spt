@@ -63,6 +63,7 @@ pub const KEYS: &[Key] = &[
         KeyType::Number,
         &["/audio_features/speechiness"],
     ),
+    key("similarity", KeyType::Number, &["/similarity"]),
 ];
 
 pub fn find(name: &str) -> Result<&'static Key, String> {
