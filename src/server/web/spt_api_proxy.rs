@@ -202,6 +202,12 @@ impl ApiProxy {
         }
     }
 
+    // false until the first sign-in (no cached or new refresh token)
+    // background work checks it, so never opens browser by itself
+    pub async fn is_signed_in(&self) -> bool {
+        return self.auth_info.read().await.refresh_token.is_some();
+    }
+
     // signed-in user's account_id, fetches GET /me and saves the users row on first call
     pub fn auth_state(&self) -> String {
         return self.user_client_id.to_string();

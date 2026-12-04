@@ -1,5 +1,5 @@
 #!/bin/bash
 
-server_bin="./target/release/server" # from cargo build --release --bin server
+server_bin="./target/release/spt-server" # from cargo build --release --bin spt-server
 
 nohup $server_bin &

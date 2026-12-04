@@ -2,14 +2,21 @@
 name = "spt"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 [[bin]]
-name = "server"
+name = "spt-server"
 path = "src/main/server.rs"
 
 [[bin]]
-name = "client"
+# same name as the library: no docs for this binary, so that `cargo doc` has no name collision
+name = "spt"
 path = "src/main/client.rs"
+doc = false
+
+[features]
+# graphical client, not built yet: the release workflow already builds variants with it
+gui = []
 
 [dependencies]
 reqwest = { version = "0.11", features = ["json"] }

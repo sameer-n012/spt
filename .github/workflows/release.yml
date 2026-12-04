@@ -1,0 +1,129 @@
+# Release when the version in Cargo.toml changes.
+# A push to main that touches Cargo.toml runs this. If tag v<version> does not exist yet, it runs
+# the quality gates, builds every variant for every platform and publishes a GitHub release
+# tagged v<version> with one archive per variant and platform.
+# GitHub Actions only reads YAML, so this file cannot be JSON.
+
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml]
+  workflow_dispatch: # manual run: releases only if the tag for the current version is missing
+
+permissions:
+  contents: read
+
+env:
+  # same toolchain as local development, so new clippy lints can't break a release
+  RUST_TOOLCHAIN: "1.88.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      release: ${{ steps.check.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tags
+      - id: check
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::no version in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
+            echo "v$version is already released, nothing to do"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: bash scripts/check.sh
+      - run: cargo clippy --all-targets --features gui -- -D warnings
+
+  build:
+    needs: [version, test]
+    strategy:
+      fail-fast: true
+      matrix:
+        platform:
+          - { os: macos-14, target: aarch64-apple-darwin }
+          # Intel macOS is cross-compiled on the Apple Silicon runner
+          - { os: macos-14, target: x86_64-apple-darwin }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+        variant:
+          - { name: client-cli, bins: "--bin spt", features: "" }
+          - { name: client-cli-gui, bins: "--bin spt", features: "--features gui" }
+          - { name: full-cli, bins: "--bin spt --bin spt-server", features: "" }
+          - { name: full-cli-gui, bins: "--bin spt --bin spt-server", features: "--features gui" }
+    runs-on: ${{ matrix.platform.os }}
+    env:
+      ARCHIVE: spt-v${{ needs.version.outputs.version }}-${{ matrix.variant.name }}-${{ matrix.platform.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.platform.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform.target }}-${{ matrix.variant.name }}
+      - name: Build
+        run: >
+          cargo build --release --locked
+          --target ${{ matrix.platform.target }}
+          ${{ matrix.variant.bins }} ${{ matrix.variant.features }}
+      - name: Package
+        run: |
+          mkdir "$ARCHIVE"
+          for bin in ${{ matrix.variant.bins }}; do
+            if [ "$bin" != "--bin" ]; then
+              cp "target/${{ matrix.platform.target }}/release/$bin" "$ARCHIVE/"
+            fi
+          done
+          cp .env.example README.md "$ARCHIVE/"
+          tar czf "$ARCHIVE.tar.gz" "$ARCHIVE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: ${{ env.ARCHIVE }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the tag and the release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: v${{ needs.version.outputs.version }}
+        run: >
+          gh release create "$VERSION" dist/*.tar.gz
+          --repo "$GITHUB_REPOSITORY"
+          --target "$GITHUB_SHA"
+          --title "$VERSION"
+          --generate-notes

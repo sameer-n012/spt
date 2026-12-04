@@ -1,46 +1,291 @@
-# Spotify Terminal Application
+# spt: Spotify Terminal Application
 
 #### Sameer Narendran
 
 #### 2024-10-25
 
-### Features
+`spt` controls Spotify from the terminal and works on lists of tracks: play, queue, search,
+sort, filter, shuffle, compare and edit playlists, combined in pipelines such as
 
-- [x] Playback Control
-  - [x] Now Playing
-  - [x] Play
-  - [x] Pause
-  - [x] Next
-  - [x] Previous
-  - [x] Show Volume
-  - [x] Volume Control
-  - [x] Device Selection
-  - [x] Show Devices
-- [ ] Search
-  - [ ] Song
-  - [ ] Artist
-  - [ ] Album
-  - [ ] Playlists
-- [ ] Playlist Management
-  - [ ] Local Playlist Creation
-  - [ ] Local/Remote Playlist Deletion
-  - [ ] Local Playlist Song Addition
-  - [ ] Local Playlist Song Deletion
-- [ ] Remote Push
-  - [ ] Transaction Management
-- [ ] Cache Database
-  - [ ] Cache From Remote
-  - [ ] Track Database
-  - [ ] Artist Database
-  - [ ] Album Database
-  - [ ] Playlist Database
-- [ ] Track Filtering (SQL-like queries)
-  - [ ] Artist
-  - [ ] Album
-  - [ ] Playlist
-  - [ ] Track Analysis
+```
+list spotify:playlist:A > closest spotify:playlist:B > head -n 5 > queue_add
+```
 
-  ### Notes
-  - [Launch Daemons Documentation](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)
-  - [Launch Daemons Examples](https://github.com/tjluoma/launchd-keepalive)
-  - [Spotify API Documentation](https://developer.spotify.com/documentation/web-api/)
+It has two programs:
+
+- **`spt-server`**: a local HTTP server. It owns the Spotify sign-in, sends all Spotify Web API
+  requests, keeps a SQLite cache (tracks, albums, playlists, audio features) and records your
+  plays, skips and replays. It runs until you stop it (Ctrl-C).
+- **`spt`**: the command line client. It talks only to the local server.
+
+## Requirements
+
+- A **Spotify Premium** account. Playback control needs Premium, and since February 2026 the
+  owner of a Spotify app also needs Premium for the app to work.
+- A Spotify app of your own (free), in Development Mode:
+  1. Open <https://developer.spotify.com/dashboard> and create an app.
+  2. Add the redirect URI `http://127.0.0.1:8080/auth/cb` (it must equal
+     `SPT_SERVER_CALLBACK_URL`).
+  3. Copy the app's **Client ID**. No client secret is needed: sign-in uses PKCE.
+- To build from source: Rust 1.88 or newer (`rustup`, <https://rustup.rs>).
+
+## Install
+
+### From a release
+
+Each [GitHub release](../../releases) has one archive per variant and platform:
+
+| Variant | Contents |
+|---|---|
+| `full-cli` | `spt` + `spt-server` |
+| `client-cli` | `spt` only (for a machine that uses a server elsewhere) |
+| `full-cli-gui`, `client-cli-gui` | the same with the GUI (not built yet; for now these equal the cli archives) |
+
+Platforms: `aarch64-apple-darwin` (Apple Silicon Mac), `x86_64-apple-darwin` (Intel Mac),
+`x86_64-unknown-linux-gnu` (Linux). Unpack it, then set up `.env` (see Configure).
+
+The binaries are not signed. On macOS, allow them once with
+`xattr -d com.apple.quarantine spt spt-server`.
+
+### From source
+
+```
+git clone https://github.com/sameer-n012/spt.git
+cd spt
+cargo build --release          # target/release/spt and target/release/spt-server
+```
+
+### On your PATH
+
+Put both binaries in a directory on your `PATH` (for example `~/.local/bin`), or run
+`cargo install --path .` (it installs both to `~/.cargo/bin`). Then `spt` and `spt-server`
+work from any directory. Both read `.env` and write `logs/` relative to the directory you
+start them in, so start them from the directory that has your `.env`.
+
+## Configure
+
+Both programs read a `.env` file from the directory you start them in. Copy the example and
+fill in your Client ID:
+
+```
+cp .env.example .env
+```
+
+| Variable | Used by | Meaning |
+|---|---|---|
+| `SPT_SPOTIFY_API_CLIENT_ID` | server | Client ID of your Spotify app (required) |
+| `SPT_SERVER_CALLBACK_URL` | server | Redirect URI registered in the app, default `http://127.0.0.1:8080/auth/cb` |
+| `SPT_SPOTIFY_API_SCOPE` | server | OAuth scopes; keep the value from `.env.example` |
+| `SPT_SPOTIFY_API_BASE_URL` | server | `https://api.spotify.com/v1` |
+| `SPT_SERVER_PORT` | server | Port, default `8080` |
+| `SPT_SERVER_TIMEOUT_SECONDS` | server | A client with no request for this long is forgotten (the server keeps running) |
+| `SPT_DB_URL`, `SPT_DB_PORT` | server | SQLite file (created if missing), e.g. `spt.db`, and `0` |
+| `SPT_RECCOBEATS_API_BASE_URL` | server | Audio features source, default `https://api.reccobeats.com` |
+| `SPT_SERVER_BASE_URL` | client | Where the server is, e.g. `http://127.0.0.1:8080` |
+| `SPT_MAX_SERVER_RETRIES` | client | e.g. `3` |
+
+Logs go to `logs/` in the start directory.
+
+## Run
+
+1. Start the server and leave it running (a separate terminal, or in the background):
+
+   ```
+   spt-server               # from source: cargo run --release --bin spt-server
+   ```
+
+   `start_server.sh` starts `target/release/spt-server` in the background with `nohup`.
+
+2. Run commands with the client:
+
+   ```
+   spt now                  # one command, then exit
+   spt                      # console: a spt> prompt, one expression per line
+   ```
+
+   Without the binaries on your `PATH`, use `./spt` and `./spt-server`.
+
+   The first command opens your browser for the Spotify sign-in. After that the tokens are
+   kept in the database, so restarts don't ask again.
+
+In the console, `exit`, `quit` or Ctrl-D leaves and Ctrl-C clears the line. The examples
+below use the console (`spt>`). In one-shot mode, the shell sees the line first: see
+[Shell quoting](#shell-quoting).
+
+The server polls what is playing (every 10 s while something plays, every 60 s otherwise) to
+count plays, skips and replays, also when you listen in other Spotify apps. `shuffle` uses
+this history.
+
+## Syntax
+
+### Items and pipelines
+
+Commands work on **lists of items**. An item is a Spotify URI
+(`spotify:track:…`, `spotify:album:…`, `spotify:playlist:…`, `spotify:artist:…`,
+`spotify:show:…`, `spotify:episode:…`), a local playlist (`spt:playlist:<n>`) or a device
+(`device:<id>`). Get URIs with `-i` (below) or "Share → Copy link" in the Spotify app
+(`open.spotify.com/track/<id>` is `spotify:track:<id>`).
+
+Data flows from left to right:
+
+```
+spt> recent 20 > unique > sort --by tempo --desc > head -n 5
+```
+
+| Kind | Commands | Behavior |
+|---|---|---|
+| Source | `now`, `recent`, `queue`, `devices`, `list`, `search` | Output = the input, then the source's items |
+| Transform | `sort`, `unique`, `filter`, `head`, `tail`, `shuffle`, `closest` | Changes the order or content of the input |
+| Sink | `queue_add`, `device`, `create_playlist`, `playlist_add`, `playlist_remove`, `info`, `similarity` | Uses the input (side effect or report), then passes it on |
+| Action | `play`, `pause`, `next`, `previous`, `volume`, `playlist_dedupe`, `playlist_delete`, `push`, `pending`, `discard` | Standalone only, not in a pipeline |
+
+URIs given as arguments are added to the input: `list A B`, `sort A B --by name`,
+`queue_add A`. Playlists, albums and shows given to `list` or to a sink expand to their items.
+
+### Operators
+
+| Symbol | Word | Meaning |
+|---|---|---|
+| `>` | `then` | Pipe: the left result is the input of the right side |
+| `\|` | `or` | Union: each item max(count left, count right) times |
+| `+` | `cat` | Concatenation: left items, then right items |
+| `&` | `and` | Intersection: each item min(count left, count right) times |
+| `-` | `minus` | Difference: each item max(0, count left − count right) times |
+| `( … )` | | Grouping |
+
+`&` binds tightest, then `|` `+` `-`, then `>`. All are left-associative:
+`a & b > c` is `(a & b) > c`. Both sides of a set operator get the same input.
+
+```
+spt> list P1 & list P2 > create_playlist --name "In both"
+spt> (list P1 | list P2) - list P3
+```
+
+### Output
+
+The last command prints its items. Flags on the last command choose the format:
+
+| Flag | Prints |
+|---|---|
+| `-h` (default) | `"name" - album by artist`; devices by name |
+| `-i` | URIs, one per line |
+| `-l` | Long form: devices with type, state and volume; `closest` scores |
+
+A sink at the end prints its message instead (e.g. `Added 5 to queue.`). A line stops at the
+first error. In one-shot mode the exit code is then 1.
+
+### Commands
+
+**Playback**
+
+| Command | Does |
+|---|---|
+| `now` | The playing track or episode |
+| `recent [n]` | Recently played, `n` 1–50 (default 20) |
+| `queue` | The upcoming queue |
+| `play`, `pause` | Resume / pause |
+| `next [n]`, `previous [n]` | Skip forward / back `n` times |
+| `volume [0-100]` | Show or set the volume |
+| `devices` | Available devices |
+| `device <name or id>` | Move playback there (`device Living Room`); as a sink, to the first device of the input |
+| `queue_add [uris]` | Add the input (and args) to the queue |
+
+**Finding and inspecting**
+
+| Command | Does |
+|---|---|
+| `search <text> [--type t1,t2] [-n count]` | Search Spotify. Types: `track`, `album`, `artist`, `playlist`, `show`, `episode` (default all); `-n` per type, 1–50 (default 10) |
+| `list [uris]` | The items of playlists/albums/shows, or the tracks given |
+| `info [uris] [--features]` | Details of each item (artists, album, date, duration, explicit, …); `--features` adds audio features of tracks |
+
+**Changing lists**
+
+| Command | Does |
+|---|---|
+| `sort [uris] [--by key] [--desc]` | Sort (default key `name`) |
+| `filter --<key> <value>` | Keep matching items; several filters must all match |
+| `unique` | Drop repeats, keep the first |
+| `head [-n count]`, `tail [-n count]` | First / last `count` items (default 10) |
+| `shuffle [--by method]` | `balanced` (default: songs you haven't heard lately first, often skipped ones later, artists spread out), `uniform`, `familiar` (recently played first), `fresh` (recently played last) |
+
+Keys for `sort` and `filter`: `name`, `artist`, `album`, `release_date`, `added_at` (text);
+`duration_ms`, `tempo`, `energy`, `danceability`, `valence`, `acousticness`,
+`instrumentalness`, `liveness`, `loudness`, `speechiness`, `similarity` (numbers);
+`explicit` (true/false). Filter values: text matches if it contains the value (any case);
+numbers take `120`, `90..120`, `50..` or `..120`. Items without a value sort last and never
+match.
+
+Audio features (tempo, energy, …) come from [ReccoBeats](https://reccobeats.com), because
+Spotify no longer gives them to new apps. About a quarter of tracks have none.
+
+**Similarity**
+
+| Command | Does |
+|---|---|
+| `similarity [uris] [--missing] [--skip-missing] [--focus p]` | One score 0–1 for how alike two sides are. With input: input vs args; else first arg vs the rest. Two tracks: their score; a track and a list: the mean over the list; two lists: the mean over all pairs |
+| `closest <reference uris> [--skip-missing] [--focus p]` | Sort the input by similarity to the reference, highest first (`-l` shows scores) |
+
+The score combines audio features (tempo, key, loudness, energy, …), shared artists, album,
+release year, duration and explicit. `--missing` shows how many tracks had no audio features,
+`--skip-missing` leaves them out. `--focus p` (1 or more, default 1) moves each score from the
+mean toward the best single match.
+
+```
+spt> similarity spotify:album:A spotify:album:B --missing
+spt> list spotify:playlist:A > closest spotify:playlist:B > head -n 5
+```
+
+**Playlists**
+
+| Command | Does |
+|---|---|
+| `create_playlist --name <name> [--public\|--private] [uris]` | New playlist from the input (default private) |
+| `playlist_add <playlist> [uris]` | Add the input (and args) |
+| `playlist_remove <playlist> [uris]` | Remove those items |
+| `playlist_dedupe <playlists>` | Remove repeated items |
+| `playlist_delete <playlists>` | Delete (unfollow) |
+
+Playlist commands change Spotify at once (`--remote`, the default) or only the local copy
+(`--local`). Local changes are kept as pending changes until you push or discard them:
+
+| Command | Does |
+|---|---|
+| `pending <playlists> \| --all` | Show pending local changes |
+| `push <playlists> \| --all [--ours]` | Apply them to Spotify, merged with changes made there since; `--ours` replaces the Spotify list with the local copy instead |
+| `discard <playlists> \| --all` | Drop them |
+
+A playlist made with `create_playlist --local` is `spt:playlist:<n>` until it is pushed.
+
+### Shell quoting
+
+In one-shot mode (`spt …`) the shell reads the line first. `>`, `|`, `&`, `(`, `)` and
+quotes are special to it, so either use the word operators or quote the whole line:
+
+```
+$ spt list P1 and list P2 then create_playlist --name both
+$ spt 'list P1 & list P2 > create_playlist --name both'
+$ spt 'search "rock and roll" --type track'   # quotes inside the line reach spt
+```
+
+Words that are operators (`and`, `or`, `then`, `cat`, `minus`) or start with `-` end a search
+or name unless quoted: `search "rock and roll"`. In the console no shell is involved.
+
+## Development
+
+```
+cargo build
+cargo run --bin spt-server        # in one terminal
+cargo run --bin spt -- now        # in another
+bash scripts/check.sh             # fmt --check, clippy -D warnings, tests
+```
+
+Releases: bump `version` in `Cargo.toml` and push to `main`. The `release` workflow runs the
+checks, builds every variant and platform, and publishes the release `v<version>`.
+
+## Notes
+
+- Spotify Development Mode limits apps to 5 users and removes some endpoints and fields
+  (recommendations, related artists, popularity, Spotify's own audio features).
+- [Spotify Web API documentation](https://developer.spotify.com/documentation/web-api/)
+- [Launch Daemons documentation](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html),
+  [examples](https://github.com/tjluoma/launchd-keepalive) (to start the server at login)

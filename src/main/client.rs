@@ -9,7 +9,10 @@ async fn main() {
     // load environment variables from .env file
     dotenv().ok();
 
-    // initialize logging
+    // initialize logging (logs/ may not exist next to a release binary)
+    if let Err(e) = std::fs::create_dir_all("logs") {
+        eprintln!("Failed to create logs directory: {}", e);
+    }
     let log_file_name = format!(
         "logs/spt_client_{}.log",
         Local::now().format("%Y%m%d-%H%M%S")
