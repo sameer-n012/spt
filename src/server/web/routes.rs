@@ -84,6 +84,15 @@ fn forbidden() -> JsonReply {
     );
 }
 
+// 401 = this client_id is unknown (never given out, or removed after inactivity).
+// the client then gets a new client_id from /init and sends the request again
+fn unknown_client() -> JsonReply {
+    return warp::reply::with_status(
+        warp::reply::json(&serde_json::json!({"error": "Error: unknown client_id"})),
+        warp::http::StatusCode::UNAUTHORIZED,
+    );
+}
+
 // takes client_id out of the query, marks the client active and returns
 // its proxy
 async fn client_proxy(
@@ -99,20 +108,21 @@ async fn client_proxy(
         error!("Received call to route /{} without client_id.", route);
         return Err(forbidden());
     };
-    client_last_activity
-        .lock()
-        .await
-        .insert(client_id, Instant::now());
     info!(
         "Received call to route /{} from client_id {}.",
         route, client_id
     );
 
-    let proxy = api_proxies.read().await.get(&client_id).map(Arc::clone);
-    return proxy.ok_or_else(|| {
-        error!("No proxy found for client_id {}.", client_id);
-        forbidden()
-    });
+    let Some(proxy) = api_proxies.read().await.get(&client_id).map(Arc::clone) else {
+        warn!("No proxy found for client_id {}.", client_id);
+        return Err(unknown_client());
+    };
+    // only known ids are marked active, so unknown ids never get into the activity map
+    client_last_activity
+        .lock()
+        .await
+        .insert(client_id, Instant::now());
+    return Ok(proxy);
 }
 
 // one item (tracks/{id}) from the cache, or from spotify then cached
@@ -602,45 +612,18 @@ fn construct_json_fwd_route_no_body(
                 async move {
                     update_last_request_time(&last_request_time).await;
 
-                    // client_id is ours, don't forward it to spotify
-                    let client_id = query
-                        .remove("client_id")
-                        .and_then(|s| s.parse::<u64>().ok());
-                    if client_id.is_none() {
-                        error!("Received call to route /{} without client_id.", full_route);
-                        return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                            warp::reply::json(&serde_json::json!({})),
-                            warp::http::StatusCode::FORBIDDEN,
-                        ));
-                    }
-
-                    // Update client activity
+                    // client_id is ours, client_proxy takes it out so it is not sent to spotify
+                    let proxy = match client_proxy(
+                        &mut query,
+                        &full_route,
+                        &api_proxies,
+                        &client_last_activity,
+                    )
+                    .await
                     {
-                        let mut activity_map = client_last_activity.lock().await;
-                        activity_map.insert(client_id.unwrap(), Instant::now());
-                    }
-
-                    info!(
-                        "Received call to route /{} from client_id {}.",
-                        full_route,
-                        client_id.unwrap()
-                    );
-
-                    let proxy = if let Some(id) = client_id {
-                        let proxies = api_proxies.read().await;
-                        proxies.get(&id).map(Arc::clone)
-                    } else {
-                        None
+                        Ok(proxy) => proxy,
+                        Err(reply) => return Ok::<_, warp::Rejection>(reply),
                     };
-                    if proxy.is_none() {
-                        error!("No proxy found for client_id {}.", client_id.unwrap());
-                        return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                            warp::reply::json(&serde_json::json!({})),
-                            warp::http::StatusCode::FORBIDDEN,
-                        ));
-                    }
-
-                    let proxy = proxy.unwrap();
                     let shortened_route = &full_route["api/spt-fwd/".len()..];
 
                     // Try DB cache for GET requests to immutable items
@@ -726,45 +709,18 @@ fn construct_json_fwd_route_with_body(
                 async move {
                     update_last_request_time(&last_request_time).await;
 
-                    // client_id is ours, don't forward it to spotify
-                    let client_id = query
-                        .remove("client_id")
-                        .and_then(|s| s.parse::<u64>().ok());
-                    if client_id.is_none() {
-                        error!("Received call to route /{} without client_id.", full_route);
-                        return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                            warp::reply::json(&serde_json::json!({})),
-                            warp::http::StatusCode::FORBIDDEN,
-                        ));
-                    }
-
-                    // Update client activity
+                    // client_id is ours, client_proxy takes it out so it is not sent to spotify
+                    let proxy = match client_proxy(
+                        &mut query,
+                        &full_route,
+                        &api_proxies,
+                        &client_last_activity,
+                    )
+                    .await
                     {
-                        let mut activity_map = client_last_activity.lock().await;
-                        activity_map.insert(client_id.unwrap(), Instant::now());
-                    }
-
-                    info!(
-                        "Received call to route /{} from client_id {}.",
-                        full_route,
-                        client_id.unwrap()
-                    );
-
-                    let proxy = if let Some(id) = client_id {
-                        let proxies = api_proxies.read().await;
-                        proxies.get(&id).map(Arc::clone)
-                    } else {
-                        None
+                        Ok(proxy) => proxy,
+                        Err(reply) => return Ok::<_, warp::Rejection>(reply),
                     };
-                    if proxy.is_none() {
-                        error!("No proxy found for client_id {}.", client_id.unwrap());
-                        return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                            warp::reply::json(&serde_json::json!({})),
-                            warp::http::StatusCode::FORBIDDEN,
-                        ));
-                    }
-
-                    let proxy = proxy.unwrap();
                     let shortened_route = &full_route["api/spt-fwd/".len()..];
                     let res = match route_type.clone() {
                         RouteType::Get => proxy.get(shortened_route, Some(query)).await,

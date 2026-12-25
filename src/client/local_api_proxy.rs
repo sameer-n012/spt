@@ -5,11 +5,14 @@ use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug)]
 pub struct ApiProxy {
     client: Client,
-    client_id: Option<u64>,
+    // 0 = no client_id yet (the server gives out ids from 1). atomic, so that a request
+    // with &self can get a new id when the server forgot the old one
+    client_id: AtomicU64,
     base_url: String,
     max_server_retries: u8,
 }
@@ -26,7 +29,7 @@ impl ApiProxy {
 
         let api_manager = ApiProxy {
             client: Client::new(),
-            client_id: None,
+            client_id: AtomicU64::new(0),
             base_url,
             max_server_retries,
         };
@@ -40,7 +43,11 @@ impl ApiProxy {
         debug!("Setting up client API proxy.");
 
         self.check_server(0).await?;
+        return self.register().await;
+    }
 
+    // gets a new client_id from the server's /init
+    async fn register(&self) -> Result<(), ApiError> {
         let client_id =
             ApiProxy::get_client_id(&self.client, format!("{}/{}", self.base_url, "init")).await;
 
@@ -48,7 +55,7 @@ impl ApiProxy {
             Ok(id) => match id.trim_matches('"').parse::<u64>() {
                 Ok(parsed_id) if parsed_id > 0 => {
                     info!("Client recieved client_id {} from server.", parsed_id);
-                    self.client_id = Some(parsed_id);
+                    self.client_id.store(parsed_id, Ordering::Relaxed);
                     return Ok(());
                 }
                 _ => {
@@ -116,8 +123,9 @@ impl ApiProxy {
         }
     }
 
-    // sends a request to the local server, with our client_id added to the query
-    // GET has no body, the others always send json
+    // sends a request to the local server, with our client_id added to the query.
+    // a 401 means the server forgot our client_id (inactivity), so get a new one and
+    // send once more
     async fn send(
         &self,
         method: Method,
@@ -125,17 +133,38 @@ impl ApiProxy {
         body: Option<Value>,
         params: Option<HashMap<String, String>>,
     ) -> Result<(StatusCode, Value), ApiError> {
-        let Some(client_id) = self.client_id else {
+        let params = params.unwrap_or_default();
+        let body = body.unwrap_or(json!({}));
+        match self.send_once(&method, endpoint, &body, &params).await {
+            Err(ApiError::ResponseError401) => {
+                info!("Server does not know our client_id, requesting a new one.");
+                self.register().await?;
+                return self.send_once(&method, endpoint, &body, &params).await;
+            }
+            res => return res,
+        }
+    }
+
+    // GET has no body, the others always send json
+    async fn send_once(
+        &self,
+        method: &Method,
+        endpoint: &str,
+        body: &Value,
+        params: &HashMap<String, String>,
+    ) -> Result<(StatusCode, Value), ApiError> {
+        let client_id = self.client_id.load(Ordering::Relaxed);
+        if client_id == 0 {
             return Err(ApiError::InvalidAccessToken);
-        };
+        }
 
         let url = format!("{}/{}", self.base_url, endpoint);
-        let mut q_params = params.unwrap_or_default();
+        let mut q_params = params.clone();
         q_params.insert("client_id".to_string(), client_id.to_string());
 
         let mut request = self.client.request(method.clone(), &url).query(&q_params);
-        if method != Method::GET {
-            request = request.json(&body.unwrap_or(json!({})));
+        if *method != Method::GET {
+            request = request.json(body);
         }
 
         let response = match request.send().await {
