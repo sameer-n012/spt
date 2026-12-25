@@ -39,13 +39,19 @@ async fn main() {
 
     info!("Starting client.");
 
+    // `spt help ...` works without a running server
+    let args = std::env::args().collect::<Vec<String>>();
+    if let Some(res) = client::cli::cli_app::help_line(&args[1..].join(" ")) {
+        let ok = client::cli::cli_app::print_result(res);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
     let mut api_proxy = client::local_api_proxy::ApiProxy::new();
     if let Err(e) = api_proxy.setup().await {
         error!("Failed to set up API proxy: {}", e);
         std::process::exit(1);
     }
 
-    let args = std::env::args().collect::<Vec<String>>();
     let code = client::cli::cli_app::run_cli(&mut api_proxy, args).await;
 
     info!("Stopping client.");

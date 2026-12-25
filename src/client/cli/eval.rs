@@ -22,72 +22,315 @@ pub enum Kind {
     Action,    // no items, standalone only
 }
 
-const COMMANDS: &[(&str, Kind, &[&str])] = &[
-    ("now", Kind::Source, &[]),
-    ("recent", Kind::Source, &[]),
-    ("queue", Kind::Source, &[]),
-    ("devices", Kind::Source, &[]),
-    ("list", Kind::Source, &[]),
-    (
+// one command: its own flags (item commands also get OUTPUT_FLAGS) and its help text
+struct Spec {
+    name: &'static str,
+    kind: Kind,
+    flags: &'static [&'static str],
+    usage: &'static str,
+    about: &'static str,
+}
+
+const fn spec(
+    name: &'static str,
+    kind: Kind,
+    flags: &'static [&'static str],
+    usage: &'static str,
+    about: &'static str,
+) -> Spec {
+    return Spec {
+        name,
+        kind,
+        flags,
+        usage,
+        about,
+    };
+}
+
+const LOCAL: &[&str] = &["--local", "--remote"];
+
+const COMMANDS: &[Spec] = &[
+    spec("now", Kind::Source, &[], "now", "The item that plays now."),
+    spec(
+        "recent",
+        Kind::Source,
+        &[],
+        "recent [n]",
+        "The last n played tracks (1 to 50, default 20).",
+    ),
+    spec(
+        "queue",
+        Kind::Source,
+        &[],
+        "queue",
+        "The upcoming items in the queue.",
+    ),
+    spec(
+        "devices",
+        Kind::Source,
+        &[],
+        "devices",
+        "Your Spotify devices.",
+    ),
+    spec(
+        "list",
+        Kind::Source,
+        &[],
+        "list [uris]",
+        "The items of the input and the uris. Playlists, albums and shows expand.",
+    ),
+    spec(
         "playlists",
         Kind::Source,
         &["--local", "--remote", "--ours"],
+        "playlists [--local|--remote] [--ours]",
+        "Your playlists. --local: only playlists not pushed yet, --remote: only Spotify's, \
+         --ours: only playlists you own.",
     ),
-    ("search", Kind::Source, &["--type", "-n"]),
-    ("sort", Kind::Transform, &["--by", "--desc"]),
-    ("unique", Kind::Transform, &[]),
-    ("head", Kind::Transform, &["-n"]),
-    ("tail", Kind::Transform, &["-n"]),
-    ("shuffle", Kind::Transform, &["--by"]),
-    ("closest", Kind::Transform, &["--focus", "--skip-missing"]),
-    ("filter", Kind::Transform, &[]), // --<key> for every key in keys::KEYS
-    ("queue_add", Kind::Sink, &[]),
-    (
+    spec(
+        "search",
+        Kind::Source,
+        &["--type", "-n"],
+        "search <text> [--type t1,t2] [-n count]",
+        "Searches Spotify. Types: track, album, artist, playlist, show, episode (default all). \
+         -n: 1 to 50 per type (default 10). Quote words that are operators or flags.",
+    ),
+    spec(
+        "sort",
+        Kind::Transform,
+        &["--by", "--desc"],
+        "sort [uris] --by <key> [--desc]",
+        "Sorts the items by a key (default name). Items without a value go last.",
+    ),
+    spec(
+        "unique",
+        Kind::Transform,
+        &[],
+        "unique [uris]",
+        "Removes repeated items, keeps the first.",
+    ),
+    spec(
+        "head",
+        Kind::Transform,
+        &["-n"],
+        "head [uris] [-n count]",
+        "The first count items (default 10).",
+    ),
+    spec(
+        "tail",
+        Kind::Transform,
+        &["-n"],
+        "tail [uris] [-n count]",
+        "The last count items (default 10).",
+    ),
+    spec(
+        "shuffle",
+        Kind::Transform,
+        &["--by"],
+        "shuffle [uris] [--by uniform|balanced|familiar|fresh]",
+        "Shuffles the items (default balanced). familiar/fresh prefer often/rarely played items.",
+    ),
+    spec(
+        "closest",
+        Kind::Transform,
+        &["--focus", "--skip-missing"],
+        "closest <reference uris> [--focus p] [--skip-missing]",
+        "Sorts tracks by similarity to the references. Uses audio features, sets key \
+         similarity.",
+    ),
+    // --<key> for every key in keys::KEYS
+    spec(
+        "filter",
+        Kind::Transform,
+        &[],
+        "filter [uris] --<key> <value> ...",
+        "Keeps items that match all filters. Text: contains, numbers: 50.. ..120 90..120 120, \
+         bools: true/false.",
+    ),
+    spec(
+        "queue_add",
+        Kind::Sink,
+        &[],
+        "queue_add [uris]",
+        "Adds the items to the queue.",
+    ),
+    spec(
         "create_playlist",
         Kind::Sink,
         &["--name", "--public", "--private", "--local", "--remote"],
+        "create_playlist --name <name> [--public|--private] [--local|--remote] [uris]",
+        "Creates a playlist with the items.",
     ),
-    ("playlist_add", Kind::Sink, &["--local", "--remote"]),
-    ("playlist_remove", Kind::Sink, &["--local", "--remote"]),
-    ("device", Kind::Sink, &[]),
-    ("info", Kind::Sink, &["--features"]),
-    (
+    spec(
+        "playlist_add",
+        Kind::Sink,
+        LOCAL,
+        "playlist_add <playlist> [--local|--remote] [uris]",
+        "Adds the items to a playlist.",
+    ),
+    spec(
+        "playlist_remove",
+        Kind::Sink,
+        LOCAL,
+        "playlist_remove <playlist> [--local|--remote] [uris]",
+        "Removes the items from a playlist.",
+    ),
+    spec(
+        "device",
+        Kind::Sink,
+        &[],
+        "device [name|id]",
+        "Moves playback to a device (or to the first device in the input).",
+    ),
+    spec(
+        "info",
+        Kind::Sink,
+        &["--features"],
+        "info [uris] [--features]",
+        "Shows all fields of the items. --features adds the audio features of tracks.",
+    ),
+    spec(
         "similarity",
         Kind::Sink,
         &["--focus", "--missing", "--skip-missing"],
+        "similarity [uris] [--focus p] [--missing] [--skip-missing]",
+        "Similarity score of two groups of tracks. The groups are the input (or the first uri) \
+         and the uris; uses audio features.",
     ),
-    ("play", Kind::Action, &[]),
-    ("pause", Kind::Action, &[]),
-    ("next", Kind::Action, &[]),
-    ("previous", Kind::Action, &[]),
-    ("volume", Kind::Action, &[]),
-    ("playlist_dedupe", Kind::Action, &["--local", "--remote"]),
-    ("playlist_delete", Kind::Action, &["--local", "--remote"]),
-    ("push", Kind::Action, &["--all", "--ours"]),
-    ("pending", Kind::Action, &["--all"]),
-    ("discard", Kind::Action, &["--all"]),
+    spec("play", Kind::Action, &[], "play", "Resumes playback."),
+    spec("pause", Kind::Action, &[], "pause", "Pauses playback."),
+    spec(
+        "next",
+        Kind::Action,
+        &[],
+        "next [n]",
+        "Skips n items (default 1).",
+    ),
+    spec(
+        "previous",
+        Kind::Action,
+        &[],
+        "previous [n]",
+        "Goes back n items (default 1).",
+    ),
+    spec(
+        "volume",
+        Kind::Action,
+        &[],
+        "volume [level]",
+        "Shows the volume, or sets it (0 to 100).",
+    ),
+    spec(
+        "playlist_dedupe",
+        Kind::Action,
+        LOCAL,
+        "playlist_dedupe <playlists> [--local|--remote]",
+        "Removes repeated items from playlists.",
+    ),
+    spec(
+        "playlist_delete",
+        Kind::Action,
+        LOCAL,
+        "playlist_delete <playlists> [--local|--remote]",
+        "Deletes playlists.",
+    ),
+    spec(
+        "push",
+        Kind::Action,
+        &["--all", "--ours"],
+        "push <playlists>|--all [--ours]",
+        "Sends pending --local changes to Spotify.",
+    ),
+    spec(
+        "pending",
+        Kind::Action,
+        &["--all"],
+        "pending <playlists>|--all",
+        "Shows pending --local changes.",
+    ),
+    spec(
+        "discard",
+        Kind::Action,
+        &["--all"],
+        "discard <playlists>|--all",
+        "Removes pending --local changes.",
+    ),
 ];
 
 const OUTPUT_FLAGS: &[&str] = &["-i", "-h", "-l"];
 
 fn kind(name: &str) -> Option<Kind> {
-    return COMMANDS.iter().find(|c| c.0 == name).map(|c| c.1);
+    return COMMANDS.iter().find(|c| c.name == name).map(|c| c.kind);
 }
 
 pub fn command_flags() -> HashMap<String, Vec<String>> {
     return COMMANDS
         .iter()
-        .map(|(name, kind, own)| {
-            let mut flags: Vec<String> = own.iter().map(|f| f.to_string()).collect();
-            if *name == "filter" {
+        .map(|c| {
+            let mut flags: Vec<String> = c.flags.iter().map(|f| f.to_string()).collect();
+            if c.name == "filter" {
                 flags.extend(KEYS.iter().map(|k| format!("--{}", k.name)));
             }
-            if *kind != Kind::Action {
+            if c.kind != Kind::Action {
                 flags.extend(OUTPUT_FLAGS.iter().map(|f| f.to_string()));
             }
-            (name.to_string(), flags)
+            (c.name.to_string(), flags)
         })
         .collect();
+}
+
+const KIND_TITLES: &[(Kind, &str)] = &[
+    (Kind::Source, "Sources (make items)"),
+    (Kind::Transform, "Transforms (change items)"),
+    (Kind::Sink, "Sinks (use items, pass them on)"),
+    (Kind::Action, "Actions (no items, alone on a line)"),
+];
+
+const HELP_FOOTER: &str = "\
+Operators: a > b (then: pipe), a | b (or: union), a + b (cat: concat),
+  a & b (and: intersection), a - b (minus: difference), ( ) to group.
+Item commands print with -h (names, default), -i (uris) or -l (long).
+Type `help <command>` for its usage, `exit` or `quit` to leave.";
+
+// `help` lists all commands, `help <command>` shows one
+pub fn help(topic: Option<&str>) -> Result<String, String> {
+    let Some(name) = topic else {
+        let width = COMMANDS.iter().map(|c| c.name.len()).max().unwrap_or(0);
+        let mut blocks = Vec::new();
+        for (kind, title) in KIND_TITLES {
+            let lines: Vec<String> = COMMANDS
+                .iter()
+                .filter(|c| c.kind == *kind)
+                .map(|c| {
+                    // the list shows only the first sentence, `help <command>` shows all
+                    let first = c.about.split_once(". ").map_or(c.about, |(s, _)| s);
+                    let first = first.trim_end_matches('.');
+                    format!("  {:<w$}  {}.", c.name, first, w = width)
+                })
+                .collect();
+            blocks.push(format!("{}:\n{}", title, lines.join("\n")));
+        }
+        blocks.push(HELP_FOOTER.to_string());
+        return Ok(blocks.join("\n\n"));
+    };
+    let Some(c) = COMMANDS.iter().find(|c| c.name == name) else {
+        return Err(format!(
+            "Error: unknown command `{}`, type help for a list",
+            name
+        ));
+    };
+    let mut lines = vec![format!("Usage: {}", c.usage), c.about.to_string()];
+    match c.name {
+        "sort" | "filter" => lines.push(format!(
+            "Keys: {}",
+            KEYS.iter().map(|k| k.name).collect::<Vec<_>>().join(", ")
+        )),
+        _ => {}
+    }
+    if c.kind != Kind::Action {
+        lines.push("Output: -h names (default), -i uris, -l long.".to_string());
+    }
+    return Ok(lines.join("\n"));
 }
 
 #[allow(async_fn_in_trait)]
@@ -1037,6 +1280,32 @@ mod tests {
             assert!(run(&mut api, bad).await.is_err(), "{}", bad);
         }
         assert!(api.calls.is_empty());
+    }
+
+    #[test]
+    fn help_text() {
+        let all = help(None).unwrap();
+        for c in COMMANDS {
+            // usage starts with the command, each command is listed once in the overview
+            assert!(c.usage.starts_with(c.name), "{}", c.name);
+            assert!(!c.about.is_empty(), "{}", c.name);
+            assert_eq!(
+                all.lines()
+                    .filter(|l| l.split_whitespace().next() == Some(c.name))
+                    .count(),
+                1,
+                "{}",
+                c.name
+            );
+        }
+        for (kind, _) in KIND_TITLES {
+            assert!(COMMANDS.iter().any(|c| c.kind == *kind));
+        }
+        let sort = help(Some("sort")).unwrap();
+        assert!(sort.starts_with("Usage: sort"));
+        assert!(sort.contains("tempo") && sort.contains("Output:"));
+        assert!(!help(Some("play")).unwrap().contains("Output:"));
+        assert!(help(Some("foo")).unwrap_err().contains("type help"));
     }
 
     async fn run(api: &mut FakeApi, input: &str) -> Result<String, String> {

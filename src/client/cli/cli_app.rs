@@ -1,4 +1,4 @@
-use crate::client::cli::eval::{command_flags, eval};
+use crate::client::cli::eval::{command_flags, eval, help};
 use crate::client::cli::parser::{parse, tokenize, verify_flags, ParseError};
 use crate::client::core::playback_manager::PlaybackManager;
 use crate::client::local_api_proxy::ApiProxy;
@@ -182,6 +182,35 @@ use std::collections::HashSet;
 //     }
 // }
 
+// None if the line is not a help line. help is not an item command, so it never goes to
+// the parser, and it needs no server
+pub fn help_line(input: &str) -> Option<Result<String, String>> {
+    let mut words = input.split_whitespace();
+    if words.next() != Some("help") {
+        return None;
+    }
+    return Some(match (words.next(), words.next()) {
+        (topic, None) => help(topic),
+        _ => Err("Error: help takes one command name".to_string()),
+    });
+}
+
+// prints a help line's result, false on error
+pub fn print_result(res: Result<String, String>) -> bool {
+    match res {
+        Ok(output) => {
+            if !output.is_empty() {
+                println!("{}", output);
+            }
+            return true;
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            return false;
+        }
+    }
+}
+
 // parses and runs one line
 async fn run(api_proxy: &mut ApiProxy, input: String) -> Result<String, String> {
     let flags = command_flags();
@@ -189,7 +218,14 @@ async fn run(api_proxy: &mut ApiProxy, input: String) -> Result<String, String> 
 
     debug!("Received command {}", input);
 
-    let parse_error = |e: ParseError| format!("Error: {}", e);
+    if let Some(res) = help_line(&input) {
+        return res;
+    }
+
+    let parse_error = |e: ParseError| match e {
+        ParseError::UnknownCommand(_) => format!("Error: {}, type help for a list", e),
+        _ => format!("Error: {}", e),
+    };
     let tokens = tokenize(&input).map_err(parse_error)?;
     let expr = parse(&tokens, &command_list).map_err(parse_error)?;
     verify_flags(&expr, &flags).map_err(parse_error)?;
@@ -202,18 +238,7 @@ async fn run(api_proxy: &mut ApiProxy, input: String) -> Result<String, String> 
 
 // runs one line and prints the result, false on error
 async fn run_and_print(api_proxy: &mut ApiProxy, input: String) -> bool {
-    match run(api_proxy, input).await {
-        Ok(output) => {
-            if !output.is_empty() {
-                println!("{}", output);
-            }
-            return true;
-        }
-        Err(e) => {
-            eprintln!("{}", e);
-            return false;
-        }
-    }
+    return print_result(run(api_proxy, input).await);
 }
 
 // spt> prompt until exit/quit/ctrl-d, ctrl-c clears the line. history is in memory only
