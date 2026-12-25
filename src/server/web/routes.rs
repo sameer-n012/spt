@@ -413,6 +413,47 @@ fn construct_audio_features_route(
         })
 }
 
+// GET api/spt-fwd/me/playlists[?ours=true] -> {"items": [...]}, see playlists::my_playlists
+fn construct_my_playlists_route(
+    api_proxies: Arc<RwLock<HashMap<u64, Arc<ApiProxy>>>>,
+    db_manager: Arc<DBManager>,
+    last_request_time: Arc<Mutex<Instant>>,
+    client_last_activity: Arc<Mutex<HashMap<u64, Instant>>>,
+) -> impl Filter<Extract = (JsonReply,), Error = Rejection> + Clone {
+    warp::path("api")
+        .and(warp::path("spt-fwd"))
+        .and(warp::path("me"))
+        .and(warp::path("playlists"))
+        .and(warp::path::end())
+        .and(warp::get())
+        .and(warp::query::<HashMap<String, String>>())
+        .and_then(move |mut query: HashMap<String, String>| {
+            let last_request_time = Arc::clone(&last_request_time);
+            let api_proxies = Arc::clone(&api_proxies);
+            let db_manager = Arc::clone(&db_manager);
+            let client_last_activity = Arc::clone(&client_last_activity);
+
+            async move {
+                update_last_request_time(&last_request_time).await;
+                let route = "api/spt-fwd/me/playlists";
+                let proxy = match client_proxy(
+                    &mut query,
+                    route,
+                    &api_proxies,
+                    &client_last_activity,
+                )
+                .await
+                {
+                    Ok(proxy) => proxy,
+                    Err(reply) => return Ok::<_, Rejection>(reply),
+                };
+                let ours = query.get("ours").map(String::as_str) == Some("true");
+                let res = playlists::my_playlists(&proxy, &db_manager, ours).await;
+                Ok::<_, Rejection>(json_reply(res))
+            }
+        })
+}
+
 // POST/DELETE api/spt/playlists/... playlist changes, see playlists::handle
 fn construct_playlist_route(
     api_proxies: Arc<RwLock<HashMap<u64, Arc<ApiProxy>>>>,
@@ -939,6 +980,13 @@ pub fn routes(
         ))
         .unify()
         .or(construct_play_stats_route(
+            Arc::clone(&api_proxies),
+            Arc::clone(&db_manager),
+            Arc::clone(&last_request_time),
+            Arc::clone(&client_last_activity),
+        ))
+        .unify()
+        .or(construct_my_playlists_route(
             Arc::clone(&api_proxies),
             Arc::clone(&db_manager),
             Arc::clone(&last_request_time),

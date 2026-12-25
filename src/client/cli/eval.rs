@@ -6,7 +6,7 @@ use crate::client::core::playlist_manager::{PlaylistChange, SyncOp};
 use crate::client::core::search_manager::SEARCH_TYPES;
 use crate::client::core::shuffle;
 use crate::client::core::similarity;
-use crate::util::uri_helper::{get_uri_type, UriType};
+use crate::util::uri_helper::{get_uri_type, is_local_playlist, UriType};
 use log::debug;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -28,6 +28,11 @@ const COMMANDS: &[(&str, Kind, &[&str])] = &[
     ("queue", Kind::Source, &[]),
     ("devices", Kind::Source, &[]),
     ("list", Kind::Source, &[]),
+    (
+        "playlists",
+        Kind::Source,
+        &["--local", "--remote", "--ours"],
+    ),
     ("search", Kind::Source, &["--type", "-n"]),
     ("sort", Kind::Transform, &["--by", "--desc"]),
     ("unique", Kind::Transform, &[]),
@@ -97,6 +102,7 @@ pub trait PlayerApi {
     async fn search(&mut self, query: &str, types: &[String], n: u8) -> Result<Vec<Item>, String>;
     async fn lookup(&mut self, uri: &str) -> Result<Item, String>; // one item of any spotify type
     async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String>; // playlist or album items ny uri
+    async fn playlists(&mut self, ours: bool) -> Result<Vec<Item>, String>; // spotify, then local
     async fn audio_features(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String>;
     async fn play_stats(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String>;
     async fn playlist(&mut self, change: &PlaylistChange, local: bool) -> Result<String, String>;
@@ -205,6 +211,17 @@ async fn run_command<A: PlayerApi>(
         "list" => {
             let all = with_args(api, input, &args).await?;
             expand_containers(api, all).await
+        }
+        "playlists" => {
+            // --local: only playlists not pushed yet, --remote: only spotify's
+            let local = is_local(cmd)?;
+            let narrow = local || has_flag(cmd, "--remote");
+            let all = api.playlists(has_flag(cmd, "--ours")).await?;
+            let chosen = all
+                .into_iter()
+                .filter(|p| !narrow || is_local_playlist(&p.id) == local)
+                .collect();
+            Ok(items::cat(input, chosen))
         }
         "search" => {
             // quotes are needed only for words that are operators or flags ("rock and roll")
@@ -942,6 +959,54 @@ mod tests {
             self.calls.push(format!("{:?} {:?}", op, playlists));
             return Ok("synced".to_string());
         }
+        // spotify playlist p, then local playlist 1
+        async fn playlists(&mut self, ours: bool) -> Result<Vec<Item>, String> {
+            self.calls.push(format!("playlists ours={}", ours));
+            let playlist = |uri: &str, name: &str| {
+                Item::new(
+                    uri,
+                    Some(json!({"type": "playlist", "uri": uri, "name": name})),
+                )
+            };
+            return Ok(vec![
+                playlist("spotify:playlist:p", "Road Trip"),
+                playlist("spt:playlist:1", "Draft"),
+            ]);
+        }
+    }
+
+    #[tokio::test]
+    async fn playlists_source() {
+        let mut api = FakeApi::default();
+        let ids = |out: String| -> Vec<String> { out.lines().map(String::from).collect() };
+        assert_eq!(
+            ids(run(&mut api, "playlists -i").await.unwrap()),
+            ["spotify:playlist:p", "spt:playlist:1"]
+        );
+        assert_eq!(
+            ids(run(&mut api, "playlists --local -i").await.unwrap()),
+            ["spt:playlist:1"]
+        );
+        assert_eq!(
+            ids(run(&mut api, "playlists --remote --ours -i").await.unwrap()),
+            ["spotify:playlist:p"]
+        );
+        assert_eq!(
+            ids(run(&mut api, "playlists > filter --name road -i")
+                .await
+                .unwrap()),
+            ["spotify:playlist:p"]
+        );
+        assert!(run(&mut api, "playlists --local --remote").await.is_err());
+        assert_eq!(
+            api.calls,
+            [
+                "playlists ours=false",
+                "playlists ours=false",
+                "playlists ours=true",
+                "playlists ours=false",
+            ]
+        );
     }
 
     #[tokio::test]

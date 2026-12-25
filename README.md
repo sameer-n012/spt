@@ -239,6 +239,7 @@ spt> list spotify:playlist:A > closest spotify:playlist:B > head -n 5
 
 | Command | Does |
 |---|---|
+| `playlists [--local\|--remote] [--ours]` | Your playlists: the ones in your Spotify library, then local ones not pushed yet. `--local` / `--remote` show only one kind, `--ours` only the ones you own. Playlists deleted with `--local` are left out |
 | `create_playlist --name <name> [--public\|--private] [uris]` | New playlist from the input (default private) |
 | `playlist_add <playlist> [uris]` | Add the input (and args) |
 | `playlist_remove <playlist> [uris]` | Remove those items |
@@ -255,6 +256,10 @@ Playlist commands change Spotify at once (`--remote`, the default) or only the l
 | `discard <playlists> \| --all` | Drop them |
 
 A playlist made with `create_playlist --local` is `spt:playlist:<n>` until it is pushed.
+
+```
+spt> playlists --ours > filter --name road > list > shuffle > queue_add
+```
 
 ### Shell quoting
 

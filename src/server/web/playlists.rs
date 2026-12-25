@@ -96,6 +96,85 @@ pub fn copy_entries(entries: &[Value]) -> Vec<Entry> {
         .collect();
 }
 
+// the user's playlists: spotify's (all pages of me/playlists, each one cached) without
+// those deleted with --local, then the local playlists that are not pushed yet
+// with ours, only the playlists that the signed-in user owns
+pub async fn my_playlists(
+    proxy: &ApiProxy,
+    db: &DBManager,
+    ours: bool,
+) -> Result<(StatusCode, Value), ApiError> {
+    let remote = all_pages(proxy, "me/playlists").await?;
+    for playlist in &remote {
+        if let Some(uri) = playlist["uri"].as_str() {
+            if let Err(e) = db.cache_item_from_api(uri, playlist).await {
+                warn!("Failed to cache playlist {}: {}.", uri, e);
+            }
+        }
+    }
+
+    let manager = TransactionManager::new(db);
+    let (mut local, mut deleted) = (Vec::new(), HashSet::new());
+    let pending = db
+        .pending_playlists()
+        .await
+        .map_err(|e| db_error("read pending playlists", e))?;
+    for uri in pending {
+        let state = manager
+            .state(&uri)
+            .await
+            .map_err(|e| db_error("read pending changes", e))?;
+        match state {
+            LocalState::Deleted => {
+                deleted.insert(uri);
+            }
+            LocalState::Items if is_local_playlist(&uri) => {
+                let playlist = db
+                    .get_playlist(&uri)
+                    .await
+                    .map_err(|e| db_error("read a local playlist", e))?;
+                local.extend(playlist);
+            }
+            _ => {}
+        }
+    }
+
+    let owner = match ours {
+        true => Some(own_spotify_id(proxy, db).await?),
+        false => None,
+    };
+    let items = merge_playlists(remote, local, &deleted, owner.as_deref());
+    return Ok((StatusCode::OK, json!({ "items": items })));
+}
+
+async fn own_spotify_id(proxy: &ApiProxy, db: &DBManager) -> Result<String, ApiError> {
+    let account_id = proxy
+        .account_id()
+        .await
+        .ok_or(ApiError::ResponseDataError)?;
+    return db
+        .spotify_id(&account_id)
+        .await
+        .map_err(|e| db_error("read the spotify id", e))?
+        .ok_or(ApiError::ResponseDataError);
+}
+
+// remote playlists that are not in deleted, then the local ones
+// with owner, only the playlists whose owner has that spotify id
+pub fn merge_playlists(
+    remote: Vec<Value>,
+    local: Vec<Value>,
+    deleted: &HashSet<String>,
+    owner: Option<&str>,
+) -> Vec<Value> {
+    return remote
+        .into_iter()
+        .filter(|p| p["uri"].as_str().is_some_and(|uri| !deleted.contains(uri)))
+        .chain(local)
+        .filter(|p| owner.is_none_or(|owner| p["owner"]["id"] == owner))
+        .collect();
+}
+
 // handles requests to api/spt/playlists/<path>
 pub async fn handle(
     proxy: &ApiProxy,
@@ -561,6 +640,38 @@ mod tests {
         ] {
             assert_eq!(body_uris(&bad), Err(ApiError::ResponseError400));
         }
+    }
+
+    #[test]
+    fn merge_playlists_hides_deleted_and_adds_local() {
+        let playlist = |uri: &str, owner: &str| json!({ "uri": uri, "owner": { "id": owner } });
+        let remote = vec![
+            playlist("spotify:playlist:a", "me"),
+            playlist("spotify:playlist:b", "other"),
+            playlist("spotify:playlist:c", "me"),
+            json!(null), // spotify can return null entries
+        ];
+        let local = vec![playlist("spt:playlist:1", "me")];
+        let deleted = HashSet::from(["spotify:playlist:c".to_string()]);
+        let uris = |items: Vec<Value>| -> Vec<String> {
+            return items
+                .iter()
+                .map(|p| p["uri"].as_str().unwrap_or_default().to_string())
+                .collect();
+        };
+        assert_eq!(
+            uris(merge_playlists(
+                remote.clone(),
+                local.clone(),
+                &deleted,
+                None
+            )),
+            ["spotify:playlist:a", "spotify:playlist:b", "spt:playlist:1"]
+        );
+        assert_eq!(
+            uris(merge_playlists(remote, local, &deleted, Some("me"))),
+            ["spotify:playlist:a", "spt:playlist:1"]
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@ use crate::client::local_api_proxy::ApiProxy;
 use crate::util::errors::ApiError;
 use crate::util::uri_helper::{get_id_from_uri, get_uri_type, is_local_playlist, UriType};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaylistChange {
@@ -44,8 +45,16 @@ impl<'a> PlaylistManager<'a> {
         return PlaylistManager { api_manager };
     }
 
-    pub fn playlists(&self) {
-        // self.api_manager.get("api/spt-fwd/me/playlists", None);
+    // the user's spotify playlists, then the local ones that are not pushed yet
+    // with ours, only the playlists that the user owns
+    pub async fn playlists(&self, ours: bool) -> Result<Vec<Item>, String> {
+        let params = HashMap::from([("ours".to_string(), ours.to_string())]);
+        let (_, json) = self
+            .api_manager
+            .get("api/spt-fwd/me/playlists", Some(params))
+            .await
+            .map_err(|e| format!("Error: couldn't get your playlists: {}", e))?;
+        return Ok(Item::from_array(&json["items"]));
     }
 
     pub async fn items(&self, uri: &str) -> Result<Vec<Item>, String> {

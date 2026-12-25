@@ -371,6 +371,10 @@ impl PlayerApi for PlaybackManager<'_> {
         return PlaylistManager::new(self.api_manager).items(uri).await;
     }
 
+    async fn playlists(&mut self, ours: bool) -> Result<Vec<Item>, String> {
+        return PlaylistManager::new(self.api_manager).playlists(ours).await;
+    }
+
     async fn sync(&mut self, op: &SyncOp, playlists: Option<&[String]>) -> Result<String, String> {
         return PlaylistManager::new(self.api_manager)
             .sync(op, playlists)

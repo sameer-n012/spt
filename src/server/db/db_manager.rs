@@ -569,6 +569,17 @@ impl DBManager {
         return tx.commit().await.map_err(|_| DBError::QueryError);
     }
 
+    // the spotify id of a signed-in user (users.user_id is the account_id)
+    pub async fn spotify_id(&self, user_id: &str) -> Result<Option<String>, DBError> {
+        let id: Option<Option<String>> =
+            sqlx::query_scalar("SELECT spotify_id FROM users WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_optional(self.connection.as_ref().unwrap())
+                .await
+                .map_err(|_| DBError::QueryError)?;
+        return Ok(id.flatten());
+    }
+
     // true when the playlist has local changes that are not pushed yet
     pub async fn has_pending_changes(&self, uri: &str) -> Result<bool, DBError> {
         return sqlx::query_scalar(
