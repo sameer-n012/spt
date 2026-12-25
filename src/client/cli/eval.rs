@@ -1,5 +1,6 @@
 use crate::client::cli::formatter;
-use crate::client::cli::parser::{CommandNode, Expr, Op};
+use crate::client::cli::names::{self, Names, Scope};
+use crate::client::cli::parser::{Arg, CommandNode, Expr, Op};
 use crate::client::core::items::{self, Item};
 use crate::client::core::keys::{self, KEYS};
 use crate::client::core::playlist_manager::{PlaylistChange, SyncOp};
@@ -290,6 +291,8 @@ const HELP_FOOTER: &str = "\
 Operators: a > b (then: pipe), a | b (or: union), a + b (cat: concat),
   a & b (and: intersection), a - b (minus: difference), ( ) to group.
 Item commands print with -h (names, default), -i (uris) or -l (long).
+Give items by uri, playlist id or exact name (your playlists, then recent, then search);
+  words next to each other are one name, so quote each one: queue_add \"Song A\" \"Song B\".
 Type `help <command>` for its usage, `exit` or `quit` to leave.";
 
 // `help` lists all commands, `help <command>` shows one
@@ -355,7 +358,7 @@ pub trait PlayerApi {
 pub async fn eval<A: PlayerApi>(api: &mut A, expr: &Expr) -> Result<String, String> {
     if let Expr::Command(cmd) = expr {
         if kind(&cmd.name) == Some(Kind::Action) {
-            let (args, _) = split_args(cmd)?;
+            let args = item_args(api, cmd).await?;
             if cmd.name.starts_with("playlist_") {
                 return playlist_action(api, cmd, &args).await;
             }
@@ -434,7 +437,8 @@ async fn run_command<A: PlayerApi>(
     input: Vec<Item>,
     messages: &mut Vec<String>,
 ) -> Result<Vec<Item>, String> {
-    let (args, values) = split_args(cmd)?;
+    let (_, values) = split_args(cmd)?;
+    let args = item_args(api, cmd).await?;
     debug!("Evaluating command {} with args {:?}", cmd.name, args);
 
     match cmd.name.as_str() {
@@ -887,11 +891,9 @@ fn ids(items: &[Item]) -> Vec<String> {
 }
 
 async fn find_device<A: PlayerApi>(api: &mut A, wanted: &str) -> Result<(String, String), String> {
+    // an id match comes before a name match (name case ignored)
     let devices = api.devices().await?;
-    let wanted_id = device_id(wanted);
-    return devices
-        .iter()
-        .find(|d| device_name(d) == wanted || device_id(&d.id) == wanted_id)
+    return names::find(&devices, &device_id(wanted))
         .map(|d| (device_id(&d.id), device_name(d)))
         .ok_or(format!("Error: device '{}' not found", wanted));
 }
@@ -984,13 +986,49 @@ fn last_value<'a>(values: &'a [(String, String)], flag: &str) -> Option<&'a str>
 
 type SplitArgs = (Vec<String>, Vec<(String, String)>);
 
+// what a command's plain args name: (first arg, other args). None = the args are not
+// items (numbers, search text, a playlist name to create, a device)
+fn arg_scopes(name: &str) -> Option<(Scope, Scope)> {
+    return match name {
+        "playlist_add" | "playlist_remove" => Some((Scope::Playlist, Scope::Any)),
+        "playlist_dedupe" | "playlist_delete" | "push" | "pending" | "discard" => {
+            Some((Scope::Playlist, Scope::Playlist))
+        }
+        "list" | "sort" | "unique" | "head" | "tail" | "shuffle" | "closest" | "filter"
+        | "queue_add" | "info" | "similarity" => Some((Scope::Any, Scope::Any)),
+        _ => None,
+    };
+}
+
+// the plain args, with item names turned into uris
+async fn item_args<A: PlayerApi>(api: &mut A, cmd: &CommandNode) -> Result<Vec<String>, String> {
+    let (plain, _) = split(cmd)?;
+    let Some((first, rest)) = arg_scopes(&cmd.name) else {
+        return Ok(plain.iter().map(|a| a.text.clone()).collect());
+    };
+    let mut names = Names::default();
+    let mut uris = Vec::new();
+    for (i, text) in names::group(&plain).iter().enumerate() {
+        let scope = if i == 0 { first } else { rest };
+        uris.push(names.resolve(api, text, scope).await?);
+    }
+    return Ok(uris);
+}
+
 fn split_args(cmd: &CommandNode) -> Result<SplitArgs, String> {
+    let (plain, values) = split(cmd)?;
+    return Ok((plain.iter().map(|a| a.text.clone()).collect(), values));
+}
+
+// plain args (quoting kept) and flag values
+#[allow(clippy::type_complexity)] // a private pair, a type alias would hide less than it adds
+fn split(cmd: &CommandNode) -> Result<(Vec<&Arg>, Vec<(String, String)>), String> {
     let mut plain = Vec::new();
     let mut values = Vec::new();
     let mut args = cmd.args.iter();
     while let Some(arg) = args.next() {
         if !arg.is_flag() {
-            plain.push(arg.text.clone());
+            plain.push(arg);
         } else if takes_value(cmd, &arg.text) {
             match args.next() {
                 Some(value) if !value.is_flag() => {
@@ -1394,6 +1432,67 @@ mod tests {
             ]
         );
         assert!(run(&mut api, "device Kitchen").await.is_err());
+    }
+
+    // names: own playlists/devices (id first), then recent, then search
+    #[tokio::test]
+    async fn names_instead_of_uris() {
+        let mut api = FakeApi::default();
+        let ids = |out: String| -> Vec<String> { out.lines().map(String::from).collect() };
+        // playlist name (case ignored) and playlist id, words next to each other are one name
+        assert_eq!(
+            ids(run(&mut api, "list -i road trip").await.unwrap()).len(),
+            3
+        );
+        assert_eq!(
+            api.calls,
+            ["playlists ours=false", "expand spotify:playlist:p"]
+        );
+        api.calls.clear();
+        assert_eq!(
+            run(&mut api, "list -i p").await.unwrap(),
+            "spotify:track:b\nspotify:track:c\nspotify:track:a"
+        );
+        // recent (tracks are named by their id in upper case), then search
+        assert_eq!(
+            run(&mut api, "unique -i c \"s3\"").await.unwrap(),
+            "spotify:track:c\nspotify:track:s3"
+        );
+        assert!(api.calls.iter().any(|c| c.starts_with("search s3 ")));
+        assert!(!api.calls.iter().any(|c| c.starts_with("search c ")));
+        assert!(run(&mut api, "queue_add no such song")
+            .await
+            .unwrap_err()
+            .contains("nothing named `no such song`"));
+
+        // playlist slots match own playlists only
+        api.calls.clear();
+        run(&mut api, "playlist_add Road Trip spotify:track:a")
+            .await
+            .unwrap();
+        run(&mut api, "push draft").await.unwrap();
+        assert_eq!(
+            api.calls,
+            [
+                "playlists ours=false".to_string(),
+                format!(
+                    "{:?}",
+                    PlaylistChange::Add {
+                        playlist: "spotify:playlist:p".to_string(),
+                        uris: vec!["spotify:track:a".to_string()]
+                    }
+                ),
+                "playlists ours=false".to_string(),
+                "Push { ours: false } Some([\"spt:playlist:1\"])".to_string(),
+            ]
+        );
+        assert!(run(&mut api, "playlist_dedupe Phone")
+            .await
+            .unwrap_err()
+            .contains("no playlist named `Phone`"));
+        // devices: case ignored
+        run(&mut api, "device phone").await.unwrap();
+        assert_eq!(api.calls.last().unwrap(), "transfer d2");
     }
 
     #[tokio::test]

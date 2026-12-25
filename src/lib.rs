@@ -35,6 +35,7 @@ pub mod client {
         pub mod cli_app;
         pub mod eval;
         pub mod formatter;
+        pub mod names;
         pub mod parser;
     }
     pub mod core {
