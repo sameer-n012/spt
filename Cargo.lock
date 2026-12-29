@@ -3609,7 +3609,7 @@ dependencies = [
 
 [[package]]
 name = "spt"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.21.7",
  "chrono",
@@ -3632,7 +3632,7 @@ dependencies = [
 
 [[package]]
 name = "spt-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",

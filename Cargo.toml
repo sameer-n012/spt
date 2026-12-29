@@ -6,7 +6,7 @@ resolver = "2"
 
 # of spt, spt-server and the desktop app. a new version here makes a release
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 
 [package]
 name = "spt"
