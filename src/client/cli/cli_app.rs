@@ -180,6 +180,13 @@ use rustyline::DefaultEditor;
 //     }
 // }
 
+// removes -v/--verbose from the program's arguments, true if it was there
+pub fn take_verbose(args: &mut Vec<String>) -> bool {
+    let before = args.len();
+    args.retain(|a| a != "-v" && a != "--verbose");
+    return args.len() < before;
+}
+
 // None if the line is not a help line. help is not an item command, so it never goes to
 // the parser, and it needs no server
 pub fn help_line(input: &str) -> Option<Result<String, String>> {
@@ -266,4 +273,26 @@ pub async fn run_cli(api_proxy: &ApiProxy, args: Vec<String>) -> i32 {
         return 1;
     }
     return 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbose_is_taken_out_of_the_line() {
+        let take = |line: &[&str]| {
+            let mut args: Vec<String> = line.iter().map(|a| a.to_string()).collect();
+            let verbose = take_verbose(&mut args);
+            return (verbose, args.join(" "));
+        };
+        assert_eq!(take(&["spt", "now"]), (false, "spt now".to_string()));
+        assert_eq!(take(&["spt", "-v"]), (true, "spt".to_string()));
+        assert_eq!(
+            take(&["spt", "now", "--verbose", "-i"]),
+            (true, "spt now -i".to_string())
+        );
+        let quoted = "search \"-v\"";
+        assert_eq!(take(&["spt", quoted]), (false, format!("spt {}", quoted)));
+    }
 }

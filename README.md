@@ -99,7 +99,9 @@ cp .env.example .env
 | `SPT_SERVER_BASE_URL` | client | Where the server is, e.g. `http://127.0.0.1:8080` |
 | `SPT_MAX_SERVER_RETRIES` | client | e.g. `3` |
 
-Logs go to `logs/` in the start directory.
+Logs go to `logs/` in the start directory. `spt` shows only warnings and errors on the screen;
+`spt -v` (or `--verbose`) shows all log lines, for example `spt -v now`. They go to stderr, so
+piped output stays clean.
 
 ## Run
 

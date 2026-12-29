@@ -304,7 +304,8 @@ Item commands print with -h (names, default), -i (uris) or -l (long).
 Give items by uri, playlist id or exact name (your playlists, then recent, then search);
   words next to each other are one name, so quote each one: queue_add \"Song A\" \"Song B\".
 Type `help <command>` for its usage, `exit` or `quit` to leave.
-The desktop app starts with `spt --gui` (or -g) from the shell.";
+From the shell, `spt --gui` (or -g) starts the desktop app, and --verbose (or -v) also shows
+  the log lines.";
 
 // `help` lists all commands, `help <command>` shows one
 pub fn help(topic: Option<&str>) -> Result<String, String> {

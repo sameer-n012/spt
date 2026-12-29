@@ -9,6 +9,9 @@ async fn main() {
     // load environment variables from .env file
     dotenv().ok();
 
+    let mut args = std::env::args().collect::<Vec<String>>();
+    let verbose = client::cli::cli_app::take_verbose(&mut args);
+
     // initialize logging (logs/ may not exist next to a release binary)
     if let Err(e) = std::fs::create_dir_all("logs") {
         eprintln!("Failed to create logs directory: {}", e);
@@ -29,7 +32,15 @@ async fn main() {
         })
         .level(LevelFilter::Warn)
         .level_for("spt", LevelFilter::Debug)
-        .chain(std::io::stdout())
+        .chain(
+            Dispatch::new()
+                .level(if verbose {
+                    LevelFilter::Debug
+                } else {
+                    LevelFilter::Warn
+                })
+                .chain(std::io::stderr()),
+        )
         .chain(fern::log_file(log_file_name).unwrap())
         .apply();
 
@@ -41,7 +52,6 @@ async fn main() {
 
     // `spt help ...` works without a running server
     // so does `spt --gui`
-    let args = std::env::args().collect::<Vec<String>>();
     let res = client::cli::gui::gui_line(&args[1..])
         .or_else(|| client::cli::cli_app::help_line(&args[1..].join(" ")));
     if let Some(res) = res {
