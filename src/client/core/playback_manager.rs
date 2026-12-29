@@ -5,6 +5,7 @@ use crate::client::core::search_manager::SearchManager;
 use crate::client::local_api_proxy::ApiProxy;
 use crate::util::errors::ApiError;
 use crate::util::uri_helper::is_local_playlist;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -56,11 +57,66 @@ pub struct ActiveDevice {
     pub volume: Option<u8>, // None = can't be set from here
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Repeat {
+    Off,
+    One, // the current track
+    All, // the playlist, etc
+}
+
+impl Repeat {
+    pub fn find(name: &str) -> Result<Repeat, String> {
+        return match name.to_lowercase().as_str() {
+            "off" => Ok(Repeat::Off),
+            "one" => Ok(Repeat::One),
+            "all" => Ok(Repeat::All),
+            _ => Err(format!(
+                "Error: can't repeat `{}`, use off, one or all",
+                name
+            )),
+        };
+    }
+
+    pub fn toggled(self) -> Repeat {
+        return match self {
+            Repeat::Off => Repeat::All,
+            _ => Repeat::Off,
+        };
+    }
+
+    fn state(self) -> &'static str {
+        return match self {
+            Repeat::Off => "off",
+            Repeat::One => "track",
+            Repeat::All => "context",
+        };
+    }
+
+    fn from_state(state: Option<&str>) -> Repeat {
+        return match state {
+            Some("track") => Repeat::One,
+            Some("context") => Repeat::All,
+            _ => Repeat::Off,
+        };
+    }
+
+    fn message(self) -> String {
+        return match self {
+            Repeat::Off => "Repeat is off.",
+            Repeat::One => "Repeating the current track.",
+            Repeat::All => "Repeating all.",
+        }
+        .to_string();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PlayerStatus {
     pub item: Option<Item>, // None for ads
     pub is_playing: bool,
     pub shuffle: bool, // spotify's own, it changes the order of what plays
+    pub repeat: Repeat,
     pub progress_ms: u64,
     pub device: Option<ActiveDevice>,
 }
@@ -72,6 +128,7 @@ impl PlayerStatus {
             item: Item::from_json(&json["item"]),
             is_playing: json["is_playing"].as_bool().unwrap_or(false),
             shuffle: json["shuffle_state"].as_bool().unwrap_or(false),
+            repeat: Repeat::from_state(json["repeat_state"].as_str()),
             progress_ms: json["progress_ms"].as_u64().unwrap_or(0),
             device: device["name"].as_str().map(|name| ActiveDevice {
                 id: device["id"].as_str().map(String::from),
@@ -325,6 +382,28 @@ impl<'a> PlaybackManager<'a> {
         return Ok(());
     }
 
+    pub async fn set_repeat(&self, repeat: Repeat) -> Result<(), String> {
+        let params = HashMap::from([("state".to_string(), repeat.state().to_string())]);
+        self.api_manager
+            .put("api/spt-fwd/me/player/repeat", None, Some(params))
+            .await
+            .map_err(|e| player_error(&e))?;
+        return Ok(());
+    }
+
+    // None turns it on or off
+    pub async fn repeat(&self, repeat: Option<Repeat>) -> Result<String, String> {
+        let repeat = match repeat {
+            Some(repeat) => repeat,
+            None => {
+                let status = self.status().await?.ok_or(NO_DEVICE.to_string())?;
+                status.repeat.toggled()
+            }
+        };
+        self.set_repeat(repeat).await?;
+        return Ok(repeat.message());
+    }
+
     // None = no active device
     pub async fn status(&self) -> Result<Option<PlayerStatus>, String> {
         let params = HashMap::from([("additional_types".to_string(), "track,episode".to_string())]);
@@ -451,6 +530,11 @@ impl PlayerApi for PlaybackManager<'_> {
                     }
                 }
             }
+            "repeat" => match args {
+                [] => self.repeat(None).await,
+                [mode] => self.repeat(Some(Repeat::find(mode)?)).await,
+                _ => Err("Error: repeat takes one of off, one or all".to_string()),
+            },
             _ => Err(format!("Error: unknown command `{}`", name)),
         }
     }
@@ -537,6 +621,7 @@ mod tests {
         }));
         assert_eq!(status.item.unwrap().id, "spotify:track:a");
         assert!(status.is_playing && status.shuffle);
+        assert_eq!(status.repeat, Repeat::Off);
         assert_eq!(status.progress_ms, 1500);
         let device = status.device.unwrap();
         assert_eq!((device.id.as_deref(), device.volume), (Some("d"), Some(40)));
@@ -549,6 +634,19 @@ mod tests {
         assert_eq!(status.progress_ms, 0);
         let device = status.device.unwrap();
         assert_eq!((device.id, device.volume), (None, None));
+    }
+
+    #[test]
+    fn repeat_modes() {
+        for name in ["off", "one", "all"] {
+            let repeat = Repeat::find(name).unwrap();
+            assert_eq!(Repeat::from_state(Some(repeat.state())), repeat);
+            assert_eq!(serde_json::to_value(repeat).unwrap(), name);
+        }
+        assert_eq!(Repeat::find("ONE").unwrap(), Repeat::One);
+        assert!(Repeat::find("track").is_err());
+        let toggled = [Repeat::Off, Repeat::One, Repeat::All].map(Repeat::toggled);
+        assert_eq!(toggled, [Repeat::All, Repeat::Off, Repeat::Off]);
     }
 
     #[test]

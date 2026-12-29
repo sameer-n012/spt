@@ -30,6 +30,7 @@ fn main() {
             commands::player,
             commands::player_devices,
             commands::up_next,
+            commands::recently_played,
             commands::player_action,
             commands::play_tracks,
             commands::queue_tracks,

@@ -57,9 +57,9 @@ pub const COMMANDS: &[Spec] = &[
     spec(
         "recent",
         Kind::Source,
-        &[],
-        "recent [n]",
-        "The last n played tracks (1 to 50, default 20).",
+        &["-n"],
+        "recent [-n count]",
+        "The last count played tracks (1 to 50, default 20). `recent 5` also works.",
     ),
     spec(
         "queue",
@@ -222,6 +222,14 @@ pub const COMMANDS: &[Spec] = &[
         &[],
         "volume [level]",
         "Shows the volume, or sets it (0 to 100).",
+    ),
+    spec(
+        "repeat",
+        Kind::Action,
+        &[],
+        "repeat [off|one|all]",
+        "Turns repeat on or off, or sets it. one: the current track, all: the playlist, album \
+         or list that plays. Without a mode: all if repeat is off, else off.",
     ),
     spec(
         "playlist_dedupe",
@@ -527,13 +535,16 @@ async fn run_command<A: PlayerApi>(
     match cmd.name.as_str() {
         "now" => Ok(items::cat(input, api.now().await?)),
         "recent" => {
-            let n = match args.first() {
-                None => 20,
-                Some(n) => match n.parse::<u8>() {
-                    Ok(n) if (1..=50).contains(&n) => n,
-                    _ => return Err("Error: recent takes a number from 1 to 50".to_string()),
-                },
+            // the number with or without -n, but only one
+            let count = match (last_value(&values, "-n"), args.as_slice()) {
+                (None, []) => Some(20),
+                (Some(n), []) => n.parse::<u8>().ok(),
+                (None, [n]) => n.parse::<u8>().ok(),
+                _ => None,
             };
+            let n = count
+                .filter(|n| (1..=50).contains(n))
+                .ok_or("Error: recent takes one number from 1 to 50".to_string())?;
             Ok(items::cat(input, api.recent(n).await?))
         }
         "queue" => Ok(items::cat(input, api.queue().await?)),
@@ -2013,10 +2024,23 @@ pub(super) mod tests {
         assert!(run(&api, "now > play").await.is_err());
         assert!(run(&api, "play > now").await.is_err());
         assert!(run(&api, "recent 0").await.is_err());
+        assert!(run(&api, "now > repeat").await.is_err());
         assert!(api.calls().is_empty());
 
         assert_eq!(run(&api, "next 2").await.unwrap(), "ran next");
-        assert_eq!(api.calls(), ["next 2"]);
+        assert_eq!(run(&api, "repeat one").await.unwrap(), "ran repeat");
+        assert_eq!(api.calls(), ["next 2", "repeat one"]);
+    }
+
+    #[tokio::test]
+    async fn recent_count() {
+        let api = FakeApi::default();
+        let two = run(&api, "recent 2 -i").await.unwrap();
+        assert_eq!(two.lines().count(), 2);
+        assert_eq!(run(&api, "recent -n 2 -i").await.unwrap(), two);
+        for bad in ["-n 0", "-n 51", "-n x", "-n", "3 -n 2", "2 3"] {
+            assert!(run(&api, &format!("recent {}", bad)).await.is_err());
+        }
     }
 
     #[tokio::test]

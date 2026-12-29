@@ -235,11 +235,12 @@ first error. In one-shot mode the exit code is then 1.
 | Command | Does |
 |---|---|
 | `now` | The playing track or episode |
-| `recent [n]` | Recently played, `n` 1–50 (default 20) |
+| `recent [-n count]` | Recently played tracks, 1–50 (default 20); `recent 5` also works |
 | `queue` | The upcoming queue |
 | `play`, `pause` | Resume / pause |
 | `next [n]`, `previous [n]` | Skip forward / back `n` times |
 | `volume [0-100]` | Show or set the volume |
+| `repeat [off\|one\|all]` | Repeat the current track (`one`) or the playlist, album or list that plays (`all`). Without a mode it turns repeat on (`all`) or off |
 | `devices` | Available devices |
 | `device <name or id>` | Move playback there (`device Living Room`); as a sink, to the first device of the input |
 | `queue_add [uris]` | Add the input (and args) to the queue |

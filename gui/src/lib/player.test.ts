@@ -12,6 +12,7 @@ vi.mock("./api", async (original) => ({
   getPlayer: vi.fn(),
   getDevices: vi.fn(),
   getUpNext: vi.fn(),
+  getRecent: vi.fn(),
   getFeatures: vi.fn(),
   playerAction: vi.fn(),
 }));
@@ -28,6 +29,7 @@ const playing: Player = {
   item: row("spotify:track:a"),
   isPlaying: true,
   shuffle: false,
+  repeat: "off",
   progressMs: 10_000,
   device: { id: "d", name: "Phone", volume: 40 },
 };
@@ -41,6 +43,7 @@ beforeEach(() => {
   sent.mockResolvedValue();
   vi.mocked(api.getDevices).mockResolvedValue([{ id: "d", name: "Phone", volume: 40 }]);
   vi.mocked(api.getUpNext).mockResolvedValue([row("spotify:track:b")]);
+  vi.mocked(api.getRecent).mockResolvedValue([row("spotify:track:old")]);
   vi.mocked(api.getFeatures).mockResolvedValue({});
 });
 afterEach(() => {
@@ -107,6 +110,23 @@ describe("asking for the player", () => {
     player.show(false);
   });
 
+  it("asks only for the list of the open tab", async () => {
+    asked.mockResolvedValue(null); // the played tracks are there without a player too
+    const player = new PlayerState();
+    player.show(true);
+    await wait(0);
+    expect([player.lists.next, player.lists.recent]).toEqual([[], null]);
+    expect(api.getRecent).not.toHaveBeenCalled();
+    vi.mocked(api.getRecent).mockRejectedValueOnce({ kind: "request", message: "down" });
+    player.open("recent");
+    await wait(0);
+    expect(player.listError).toBe("down");
+    await wait(15_000);
+    expect([player.listError, player.lists.recent?.length]).toEqual(["", 1]);
+    expect(api.getUpNext).not.toHaveBeenCalled();
+    player.show(false);
+  });
+
   it("asks for the devices if none is active", async () => {
     asked.mockResolvedValue(null);
     const player = new PlayerState();
@@ -160,6 +180,18 @@ describe("actions", () => {
     player.show(false);
   });
 
+  it("go through the repeat modes", async () => {
+    const player = new PlayerState();
+    player.show(true);
+    await wait(0);
+    for (const mode of ["all", "one", "off"]) {
+      await player.cycleRepeat();
+      expect(player.now?.repeat).toBe(mode);
+      expect(sent).toHaveBeenLastCalledWith({ kind: "repeat", mode });
+    }
+    player.show(false);
+  });
+
   it("show a pause at once, and ignore an older answer", async () => {
     const player = new PlayerState();
     player.show(true);
@@ -184,7 +216,7 @@ describe("actions", () => {
     await wait(700);
     vi.mocked(api.getUpNext).mockResolvedValue([row("spotify:track:queued")]);
     await wait(1_500);
-    expect(player.upNext.map((r) => r.uri)).toEqual(["spotify:track:queued"]);
+    expect(player.lists.next?.map((r) => r.uri)).toEqual(["spotify:track:queued"]);
     player.show(false);
   });
 

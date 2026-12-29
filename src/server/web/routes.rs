@@ -847,6 +847,7 @@ pub fn routes(
         "api/spt-fwd/me/player/seek",    // no db stuff
         "api/spt-fwd/me/player/volume",  // no db stuff
         "api/spt-fwd/me/player/shuffle", // no db stuff
+        "api/spt-fwd/me/player/repeat",  // no db stuff
     ];
     let api_routes = json_fwd_put_routes
         .iter()

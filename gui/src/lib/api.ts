@@ -63,12 +63,16 @@ export interface Device {
   volume: number | null;
 }
 
+/** All: the playlist, album or list that plays. One: the current track. */
+export type Repeat = "off" | "all" | "one";
+
 export interface Player {
   /** Null for ads. */
   item: Row | null;
   isPlaying: boolean;
   /** Spotify's own shuffle. It changes the order of what plays. */
   shuffle: boolean;
+  repeat: Repeat;
   progressMs: number;
   device: Device | null;
 }
@@ -78,6 +82,7 @@ export type PlayerAction =
   | { kind: "seek"; ms: number }
   | { kind: "volume"; level: number }
   | { kind: "shuffle"; on: boolean }
+  | { kind: "repeat"; mode: Repeat }
   | { kind: "device"; id: string };
 
 /** A playlist with changes that are only in spt. */
@@ -177,6 +182,11 @@ export function getDevices(): Promise<Device[]> {
 
 export function getUpNext(): Promise<Row[]> {
   return invoke("up_next");
+}
+
+/** The last played one first. */
+export function getRecent(): Promise<Row[]> {
+  return invoke("recently_played");
 }
 
 export function playerAction(action: PlayerAction): Promise<void> {

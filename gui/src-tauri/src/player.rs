@@ -5,8 +5,10 @@ use serde_json::Value;
 use spt::client::cli::eval::PlayerApi;
 use spt::client::core::items::Item;
 use spt::client::core::playback_manager::{
-    PlayRequest, PlaybackManager, PlayerStatus, NO_DEVICE, REFUSED,
+    PlayRequest, PlaybackManager, PlayerStatus, Repeat, NO_DEVICE, REFUSED,
 };
+
+const RECENT: u8 = 30; // tracks in the tab
 
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,6 +16,7 @@ pub struct Player {
     pub item: Option<Row>, // None for ads
     pub is_playing: bool,
     pub shuffle: bool,
+    pub repeat: Repeat,
     pub progress_ms: u64,
     pub device: Option<Device>,
 }
@@ -31,6 +34,7 @@ impl Player {
             item: status.item.as_ref().map(Row::from_item),
             is_playing: status.is_playing,
             shuffle: status.shuffle,
+            repeat: status.repeat,
             progress_ms: status.progress_ms,
             device: status.device.map(|d| Device {
                 id: d.id,
@@ -69,6 +73,7 @@ pub enum PlayerAction {
     Seek { ms: u64 },
     Volume { level: u8 },
     Shuffle { on: bool },
+    Repeat { mode: Repeat },
     Device { id: String },
 }
 
@@ -88,6 +93,12 @@ pub async fn up_next(api: &PlaybackManager<'_>) -> Result<Vec<Row>, String> {
     return Ok(items.iter().map(Row::from_item).collect());
 }
 
+// the last played one first
+pub async fn recent(api: &PlaybackManager<'_>) -> Result<Vec<Row>, String> {
+    let items = api.recent(RECENT).await.map_err(for_window)?;
+    return Ok(items.iter().map(Row::from_item).collect());
+}
+
 pub async fn act(api: &PlaybackManager<'_>, action: &PlayerAction) -> Result<(), String> {
     let result = match action {
         PlayerAction::Play => api.play().await.map(drop),
@@ -97,6 +108,7 @@ pub async fn act(api: &PlaybackManager<'_>, action: &PlayerAction) -> Result<(),
         PlayerAction::Seek { ms } => api.seek(*ms).await,
         PlayerAction::Volume { level } => api.set_volume((*level).min(100)).await.map(drop),
         PlayerAction::Shuffle { on } => api.set_shuffle(*on).await,
+        PlayerAction::Repeat { mode } => api.set_repeat(*mode).await,
         PlayerAction::Device { id } => api.transfer(id, "").await.map(drop),
     };
     return result.map_err(for_window);
@@ -149,6 +161,10 @@ mod tests {
         assert_eq!(
             action(json!({"kind": "shuffle", "on": true})).unwrap(),
             PlayerAction::Shuffle { on: true }
+        );
+        assert_eq!(
+            action(json!({"kind": "repeat", "mode": "one"})).unwrap(),
+            PlayerAction::Repeat { mode: Repeat::One }
         );
         assert!(action(json!({"kind": "volume", "level": -1})).is_err());
     }

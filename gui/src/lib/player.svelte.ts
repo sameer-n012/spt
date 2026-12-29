@@ -2,12 +2,14 @@
 import {
   getDevices,
   getPlayer,
+  getRecent,
   getUpNext,
   playerAction,
   toCommandError,
   type Device,
   type Player,
   type PlayerAction,
+  type Repeat,
   type Row,
 } from "./api";
 import { features } from "./features.svelte";
@@ -20,6 +22,9 @@ const TICK_MS = 250;
 /** Keys move a slider in many small steps: only the last one is sent. */
 const REST_MS = 250;
 
+const NEXT_REPEAT: Record<Repeat, Repeat> = { off: "all", all: "one", one: "off" };
+
+export type Tab = "next" | "recent";
 type Timer = ReturnType<typeof setTimeout>;
 
 class PlayerState {
@@ -28,7 +33,11 @@ class PlayerState {
   /** False until the first answer. */
   known = $state(false);
   devices = $state.raw<Device[]>([]);
-  upNext = $state.raw<Row[]>([]);
+  tab = $state<Tab>("next");
+  /** The tracks of each tab. Null until they are loaded, only the open tab loads. */
+  lists = $state.raw<Record<Tab, Row[] | null>>({ next: null, recent: null });
+  /** Why the open tab could not load. */
+  listError = $state("");
   error = $state("");
   /** Where the sliders are while the user moves them, null if they rest. */
   seekTo = $state<number | null>(null);
@@ -43,8 +52,8 @@ class PlayerState {
   #volumeTimer: Timer | undefined;
   /** Answers to requests from before the newest one or the newest action are old. */
   #newest = 0;
-  /** The track that the queue was loaded for, null to load it again, and how often. */
-  #queueOf: string | null = null;
+  /** The tab and the track that the list was loaded for, "" to load it again, and how often. */
+  #listOf = "";
   #loads = 0;
 
   duration = $derived(this.now?.item?.durationMs ?? 0);
@@ -74,7 +83,7 @@ class PlayerState {
       this.#set(now);
       this.error = "";
       if (!now) void this.loadDevices();
-      void this.#loadUpNext();
+      void this.#loadList();
     } catch (e) {
       if (request !== this.#newest) return;
       this.error = toCommandError(e).message;
@@ -102,6 +111,18 @@ class PlayerState {
   toggleShuffle(): Promise<void> {
     const on = !this.now?.shuffle;
     return this.#act({ kind: "shuffle", on }, (now) => ({ ...now, shuffle: on }));
+  }
+
+  /** Off, all, one, and off again. */
+  cycleRepeat(): Promise<void> {
+    const mode = NEXT_REPEAT[this.now?.repeat ?? "off"];
+    return this.#act({ kind: "repeat", mode }, (now) => ({ ...now, repeat: mode }));
+  }
+
+  open(tab: Tab): void {
+    this.tab = tab;
+    this.listError = "";
+    void this.#loadList();
   }
 
   /** The user moves the slider. Nothing is sent until seek(). */
@@ -176,7 +197,7 @@ class PlayerState {
 
   /** Like refresh(), but does not stop the checks that are still planned. */
   async #check(): Promise<void> {
-    this.#queueOf = null; // the queue can be another one, also with the same track
+    this.#listOf = ""; // the queue can be another one, also with the same track
     const planned = this.#timers;
     const last = planned.length <= 1;
     if (last) return this.refresh();
@@ -186,7 +207,7 @@ class PlayerState {
       const now = await getPlayer();
       if (request !== this.#newest) return;
       this.#set(now);
-      void this.#loadUpNext();
+      void this.#loadList();
     } catch {
       // the last check shows the error
     }
@@ -203,21 +224,29 @@ class PlayerState {
     if (now?.item) void features.load([now.item]);
   }
 
-  /** Loads the queue when the track changes, and once more, because Spotify is late. */
-  async #loadUpNext(): Promise<void> {
+  /** Loads the open list when the track changes, and once more, because Spotify is late. */
+  async #loadList(): Promise<void> {
+    const tab = this.tab;
     const uri = this.now?.item?.uri ?? "";
-    if (uri !== this.#queueOf) {
-      this.#queueOf = uri;
+    const key = `${tab} ${uri}`;
+    if (key !== this.#listOf) {
+      this.#listOf = key;
       this.#loads = 2;
     }
     if (this.#loads === 0) return;
     this.#loads--;
     try {
-      const rows = uri ? await getUpNext() : [];
-      if (uri === this.#queueOf) this.upNext = rows;
-    } catch {
-      // not worth an error message: the next answer asks again
-      if (uri === this.#queueOf) this.#queueOf = null;
+      const load = tab === "next" ? getUpNext : getRecent;
+      // without a track there is no queue, but there are played tracks
+      const rows = tab === "next" && !uri ? [] : await load();
+      if (key !== this.#listOf) return;
+      this.lists = { ...this.lists, [tab]: rows };
+      this.listError = "";
+    } catch (e) {
+      // the next answer about the player asks again
+      if (key !== this.#listOf) return;
+      this.#listOf = "";
+      this.listError = toCommandError(e).message;
     }
   }
 

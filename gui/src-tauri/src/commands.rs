@@ -323,6 +323,14 @@ pub async fn up_next(state: State<'_, AppState>) -> Result<Vec<Row>, CommandErro
 }
 
 #[tauri::command]
+pub async fn recently_played(state: State<'_, AppState>) -> Result<Vec<Row>, CommandError> {
+    let proxy = current_proxy(&state).await?;
+    return player::recent(&PlaybackManager::new(&proxy))
+        .await
+        .map_err(CommandError::request);
+}
+
+#[tauri::command]
 pub async fn player_action(
     state: State<'_, AppState>,
     action: PlayerAction,

@@ -9,6 +9,14 @@
   import { player } from "./player.svelte";
   import { themes } from "./themes.svelte";
 
+  const TABS = [
+    ["next", "Up next"],
+    ["recent", "Recent"],
+  ] as const;
+  const REPEAT = { off: "Repeat", all: "Repeat all", one: "Repeat one" } as const;
+
+  let tabs = $state<HTMLElement>();
+  let list = $derived(player.lists[player.tab]);
   let now = $derived(player.now);
   let item = $derived(now?.item ?? null);
   let part = $derived(player.duration > 0 ? player.progress / player.duration : 0);
@@ -39,6 +47,15 @@
   function pick(event: Event & { currentTarget: HTMLSelectElement }): void {
     const device = devices[event.currentTarget.selectedIndex - (now ? 0 : 1)];
     if (device) void player.pick(device);
+  }
+
+  // there are two tabs, so both keys go to the other one
+  function switchTab(event: KeyboardEvent): void {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const other = player.tab === "next" ? "recent" : "next";
+    player.open(other);
+    tabs?.querySelector<HTMLElement>(`#tab-${other}`)?.focus();
   }
 
   onMount(() => {
@@ -104,8 +121,13 @@
     </div>
     <div class="buttons modes">
       <button aria-pressed={now.shuffle} onclick={() => player.toggleShuffle()}>Shuffle</button>
-      <!-- only a place for it so far: SPT-41 -->
-      <button disabled title="Not available yet">Repeat</button>
+      <button
+        aria-pressed={now.repeat !== "off"}
+        title="Repeat: off, all, one"
+        onclick={() => player.cycleRepeat()}
+      >
+        {REPEAT[now.repeat]}
+      </button>
     </div>
   {:else if player.known}
     <div class="title">
@@ -155,23 +177,45 @@
 
   {#if player.known}
     <section>
-      <div class="tabs" role="tablist" aria-label="Tracks before and after">
-        <button role="tab" id="tab-next" aria-selected="true" aria-controls="tab-list">
-          Up next
-        </button>
-        <!-- only a place for it so far: SPT-42 -->
-        <button role="tab" aria-selected="false" disabled title="Not available yet">Recent</button>
+      <div
+        class="tabs"
+        role="tablist"
+        tabindex="-1"
+        aria-label="Tracks before and after"
+        bind:this={tabs}
+        onkeydown={switchTab}
+      >
+        {#each TABS as [id, label] (id)}
+          <button
+            role="tab"
+            id="tab-{id}"
+            aria-selected={player.tab === id}
+            aria-controls="tab-list"
+            tabindex={player.tab === id ? 0 : -1}
+            onclick={() => player.open(id)}
+          >
+            {label}
+          </button>
+        {/each}
       </div>
       <!-- can be focused, so that the keys scroll it -->
-      <div id="tab-list" role="tabpanel" tabindex="0" aria-labelledby="tab-next">
-        <ol>
-          {#each player.upNext as row, i (i)}
-            <li>
-              <div><span class="name">{row.name}</span><span>{row.by ?? ""}</span></div>
-              <InfoButton uri={row.uri} name={row.name} />
-            </li>
-          {/each}
-        </ol>
+      <div id="tab-list" role="tabpanel" tabindex="0" aria-labelledby="tab-{player.tab}">
+        {#if list?.length}
+          <ol>
+            {#each list as row, i (i)}
+              <li>
+                <div><span class="name">{row.name}</span><span>{row.by ?? ""}</span></div>
+                <InfoButton uri={row.uri} name={row.name} />
+              </li>
+            {/each}
+          </ol>
+        {:else if player.listError}
+          <p>Can’t load this list: {player.listError}.</p>
+        {:else if !list}
+          <p>Loading…</p>
+        {:else}
+          <p>{player.tab === "next" ? "Nothing comes next." : "Nothing was played yet."}</p>
+        {/if}
       </div>
     </section>
   {/if}
