@@ -1,0 +1,68 @@
+[
+  {
+    "name": "Fjord",
+    "library": "#c9e4f0",
+    "background": "#ffffff",
+    "player": "#0e3a5c",
+    "text": "#0b2540",
+    "calmest": "#0a9c8f",
+    "calm": "#1769d8",
+    "lively": "#5a3fd0",
+    "energetic": "#c02fa8"
+  },
+  {
+    "name": "Lagoon",
+    "library": "#b9e6df",
+    "background": "#f7fffd",
+    "player": "#05494b",
+    "text": "#06302f",
+    "calmest": "#0b8a7a",
+    "calm": "#0f7fc4",
+    "lively": "#6a4bd0",
+    "energetic": "#e0447c"
+  },
+  {
+    "name": "Citrus",
+    "library": "#ffe58f",
+    "background": "#fffdf5",
+    "player": "#3b2f7a",
+    "text": "#2b2350",
+    "calmest": "#1e8f8a",
+    "calm": "#3557d6",
+    "lively": "#b03aa6",
+    "energetic": "#e8551c"
+  },
+  {
+    "name": "Fjord night",
+    "library": "#1a3247",
+    "background": "#0f2030",
+    "player": "#1f4f70",
+    "text": "#e3f1f8",
+    "calmest": "#4fd6c4",
+    "calm": "#56a8ff",
+    "lively": "#a294ff",
+    "energetic": "#ff7ac6"
+  },
+  {
+    "name": "Iris",
+    "library": "#2b2459",
+    "background": "#17123a",
+    "player": "#4a3fb0",
+    "text": "#eceaff",
+    "calmest": "#55c7f0",
+    "calm": "#7f95ff",
+    "lively": "#c07bff",
+    "energetic": "#ff7fc4"
+  },
+  {
+    "name": "Rosewood",
+    "library": "#4a1730",
+    "background": "#2b0b1c",
+    "player": "#7d1f49",
+    "text": "#ffe9ee",
+    "calmest": "#6fa8ff",
+    "calm": "#b78bff",
+    "lively": "#ff6f9f",
+    "energetic": "#ff9a4d"
+  }
+]

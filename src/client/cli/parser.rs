@@ -66,6 +66,25 @@ pub struct Arg {
 }
 
 impl Arg {
+    // an arg that is plain text (not a flag or operator), quoted if it needs to be.
+    pub fn from_text(text: &str) -> Result<Arg, ParseError> {
+        if text.contains('"') {
+            return Err(ParseError::General(format!(
+                "`{}` can't contain a double quote",
+                text
+            )));
+        }
+        let word = Arg {
+            text: text.to_string(),
+            quoted: false,
+        };
+        let plain = matches!(tokenize(text)?.as_slice(), [Token::Word(w)] if *w == word);
+        return Ok(Arg {
+            quoted: !plain || word.is_flag(),
+            ..word
+        });
+    }
+
     // a negative number (-10..-3) is a value not a flag
     pub fn is_flag(&self) -> bool {
         let mut chars = self.text.chars();
@@ -87,6 +106,41 @@ pub struct CommandNode {
 pub enum Expr {
     Command(CommandNode),
     Binary(Op, Box<Expr>, Box<Expr>),
+}
+
+impl std::fmt::Display for Arg {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self.quoted {
+            true => write!(f, "\"{}\"", self.text),
+            false => write!(f, "{}", self.text),
+        }
+    }
+}
+
+// the line this parses from
+impl std::fmt::Display for Expr {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Expr::Command(cmd) => {
+                write!(f, "{}", cmd.name)?;
+                for arg in &cmd.args {
+                    write!(f, " {}", arg)?;
+                }
+                return Ok(());
+            }
+            Expr::Binary(op, lhs, rhs) => {
+                // operators are left associative
+                let group = |side: &Expr, min: u8| match side {
+                    Expr::Binary(inner, _, _) if inner.precedence() < min => {
+                        format!("({})", side)
+                    }
+                    _ => side.to_string(),
+                };
+                let prec = op.precedence();
+                write!(f, "{} {} {}", group(lhs, prec), op, group(rhs, prec + 1))
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -430,6 +484,49 @@ mod tests {
         check("list A>sort --desc", "(> (list A) (sort --desc))");
         check("device Living Room", "(device Living Room)");
         check("filter --tempo -10..-3", "(filter --tempo -10..-3)");
+    }
+
+    #[test]
+    fn print_and_parse_again() {
+        let commands: HashSet<String> = flags().into_keys().collect();
+        let read = |line: &str| parse(&tokenize(line).unwrap(), &commands).unwrap();
+        for (input, printed) in [
+            ("list A then sort --by tempo", "list A > sort --by tempo"),
+            ("(now | now) & now", "(now | now) & now"),
+            ("(now & now) | now", "now & now | now"),
+            ("now - (now - now)", "now - (now - now)"),
+            ("(now - now) + now", "now - now + now"),
+            ("now > (now > now)", "now > (now > now)"),
+            ("(list A > unique) | now", "(list A > unique) | now"),
+            ("list \"and\" \"-h\" -i", "list \"and\" \"-h\" -i"),
+            ("list a\"b c\"", "list a \"b c\""),
+            ("list \"\"", "list \"\""),
+        ] {
+            let expr = read(input);
+            assert_eq!(expr.to_string(), printed);
+            assert_eq!(read(printed), expr, "{}", printed);
+        }
+    }
+
+    #[test]
+    fn arg_from_text() {
+        let print = |text: &str| Arg::from_text(text).unwrap().to_string();
+        assert_eq!(print("90..120"), "90..120");
+        assert_eq!(print("-10..-3"), "-10..-3");
+        assert_eq!(print("spotify:track:a"), "spotify:track:a");
+        for quoted in [
+            "Night drive",
+            "and",
+            "-",
+            "--desc",
+            "a>b",
+            "(live)",
+            "",
+            " x",
+        ] {
+            assert_eq!(print(quoted), format!("\"{}\"", quoted));
+        }
+        assert!(Arg::from_text("7\" mix").is_err());
     }
 
     #[test]

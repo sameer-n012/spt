@@ -5,18 +5,21 @@ use log::{debug, warn};
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::RwLock;
 
 // reccobeats only takes <=40 ids per request + rate limit times
 const BATCH_SIZE: usize = 40;
 const BATCH_PAUSE: Duration = Duration::from_millis(500);
+// tracks that reccobeats doesn't know are not asked for again for this time
+const UNKNOWN_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug)]
 pub struct ReccoBeatsProxy {
     client: Client,
     base_url: String,
     backoff: RwLock<SystemTime>,
+    unknown: RwLock<HashMap<String, Instant>>, // spotify id, time requested
 }
 
 impl ReccoBeatsProxy {
@@ -25,6 +28,7 @@ impl ReccoBeatsProxy {
             client: Client::new(),
             base_url,
             backoff: RwLock::new(SystemTime::now()),
+            unknown: RwLock::new(HashMap::new()),
         };
     }
 
@@ -116,6 +120,11 @@ impl ReccoBeatsProxy {
                 _ => missing.extend(get_id_from_uri(uri).map(|id| (uri, id))),
             }
         }
+        {
+            let mut unknown = self.unknown.write().await;
+            unknown.retain(|_, asked| asked.elapsed() < UNKNOWN_FOR);
+            missing.retain(|(_, id)| !unknown.contains_key(id));
+        }
 
         for (i, chunk) in missing.chunks(BATCH_SIZE).enumerate() {
             if i > 0 {
@@ -135,6 +144,8 @@ impl ReccoBeatsProxy {
             };
             for (uri, id) in chunk {
                 let Some(features) = found.get(id) else {
+                    let mut unknown = self.unknown.write().await;
+                    unknown.insert(id.clone(), Instant::now());
                     continue;
                 };
                 if let Err(e) = db_manager.save_audio_features(uri, features).await {
@@ -272,6 +283,9 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         assert_eq!(tempos(recco.features_for(&db, &uris).await), expected);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let unknown = [uris[2].clone()];
+        assert!(recco.features_for(&db, &unknown).await.is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(db
             .get_audio_features("spotify:track:0EdMqiKs9LKXhspeQhl4RZ")

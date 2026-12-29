@@ -1519,7 +1519,10 @@ mod tests {
             .change(&local, copy, &Change::Dedupe, "t")
             .await
             .unwrap();
-        assert_eq!(db.pending_playlists().await.unwrap(), [local.clone()]);
+        assert_eq!(
+            db.pending_playlists().await.unwrap(),
+            std::slice::from_ref(&local)
+        );
         let new = "spotify:playlist:new";
         let created = serde_json::json!({
             "uri": new, "name": "Mix", "public": false, "collaborative": false,

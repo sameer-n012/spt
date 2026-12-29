@@ -92,32 +92,34 @@ fn yes_no(b: bool) -> String {
     return if b { "yes" } else { "no" }.to_string();
 }
 
-fn audio_features(f: &Value) -> Option<String> {
+// (label, value) per audio feature. None if the features are not known
+pub fn audio_features(f: &Value) -> Option<Vec<(&'static str, String)>> {
     if !f.is_object() {
         return None;
     }
     let mut parts = Vec::new();
     if let Some(t) = f["tempo"].as_f64() {
-        parts.push(format!("tempo {:.1} bpm", t));
+        parts.push(("tempo", format!("{:.1} bpm", t)));
     }
     if let Some(k) = f["key"]
         .as_u64()
         .and_then(|k| PITCH_CLASSES.get(k as usize))
     {
-        parts.push(format!("key {}", k));
+        parts.push(("key", k.to_string()));
     }
     if let Some(l) = f["loudness"].as_f64() {
-        parts.push(format!("loudness {:.1} dB", l));
+        parts.push(("loudness", format!("{:.1} dB", l)));
     }
     for name in UNIT_FEATURES {
         if let Some(v) = f[name].as_f64() {
-            parts.push(format!("{} {:.2}", name, v));
+            parts.push((name, format!("{:.2}", v)));
         }
     }
-    return Some(parts.join(", "));
+    return Some(parts);
 }
 
-pub fn print_item_info(json: &Value, features: bool) -> String {
+// (label, value) per field that the item has
+pub fn item_fields(json: &Value) -> Vec<(&'static str, String)> {
     let text = |p: &str| json.pointer(p).and_then(Value::as_str).map(String::from);
     let num = |p: &str| json.pointer(p).and_then(Value::as_i64);
     let flag = |p: &str| json.pointer(p).and_then(Value::as_bool).map(yes_no);
@@ -182,16 +184,31 @@ pub fn print_item_info(json: &Value, features: bool) -> String {
         _ => {}
     }
     fields.push(("added", text("/added_at")));
+    return fields
+        .into_iter()
+        .filter_map(|(label, value)| Some((label, value?)))
+        .collect();
+}
+
+pub fn print_item_info(json: &Value, features: bool) -> String {
+    let mut fields = item_fields(json);
     if features && json["type"] == "track" {
-        let line = audio_features(&json["audio_features"]).unwrap_or("none".to_string());
-        fields.push(("audio features", Some(line)));
+        let line = match audio_features(&json["audio_features"]) {
+            Some(parts) => parts
+                .iter()
+                .map(|(name, value)| format!("{} {}", name, value))
+                .collect::<Vec<String>>()
+                .join(", "),
+            None => "none".to_string(),
+        };
+        fields.push(("audio features", line));
     }
 
     let mut lines = vec![print_item_pretty(json, 0)];
     lines.extend(
         fields
-            .into_iter()
-            .filter_map(|(label, value)| Some(format!("  {}: {}", label, value?))),
+            .iter()
+            .map(|(label, value)| format!("  {}: {}", label, value)),
     );
     return lines.join("\n");
 }

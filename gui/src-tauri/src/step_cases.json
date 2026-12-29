@@ -1,0 +1,73 @@
+{
+  "printed": [
+    {
+      "control": { "kind": "list", "item": "spotify:playlist:5667dg8kjR1oEarG4NVHR8" },
+      "text": "list spotify:playlist:5667dg8kjR1oEarG4NVHR8"
+    },
+    { "control": { "kind": "list", "item": "Night drive" }, "text": "list \"Night drive\"" },
+    {
+      "control": { "kind": "search", "text": "rock and roll" },
+      "text": "search \"rock and roll\" --type track -n 30"
+    },
+    {
+      "control": { "kind": "search", "text": "and" },
+      "text": "search \"and\" --type track -n 30"
+    },
+    {
+      "control": { "kind": "filter", "conditions": [{ "key": "tempo", "value": "90..124" }] },
+      "text": "filter --tempo 90..124"
+    },
+    {
+      "control": {
+        "kind": "filter",
+        "conditions": [
+          { "key": "loudness", "value": "-10..-3" },
+          { "key": "artist", "value": "joy > division" },
+          { "key": "explicit", "value": "false" }
+        ]
+      },
+      "text": "filter --loudness -10..-3 --artist \"joy > division\" --explicit false"
+    },
+    {
+      "control": { "kind": "filter", "conditions": [{ "key": "name", "value": "" }] },
+      "text": "filter --name \"\""
+    },
+    {
+      "control": { "kind": "filter", "conditions": [{ "key": "name", "value": "-x" }] },
+      "text": "filter --name \"-x\""
+    },
+    { "control": { "kind": "sort", "by": "energy", "desc": true }, "text": "sort --by energy --desc" },
+    { "control": { "kind": "sort", "by": "name", "desc": false }, "text": "sort --by name" },
+    { "control": { "kind": "shuffle", "by": "fresh" }, "text": "shuffle --by fresh" },
+    {
+      "control": { "kind": "closest", "to": "spt:playlist:3", "skipMissing": true },
+      "text": "closest spt:playlist:3 --skip-missing"
+    },
+    {
+      "control": { "kind": "closest", "to": "Dawn", "skipMissing": false },
+      "text": "closest Dawn"
+    },
+    { "control": { "kind": "head", "n": 12 }, "text": "head -n 12" },
+    { "control": { "kind": "tail", "n": 0 }, "text": "tail -n 0" },
+    { "control": { "kind": "unique" }, "text": "unique" }
+  ],
+  "keys": [
+    "name",
+    "artist",
+    "album",
+    "release_date",
+    "added_at",
+    "duration_ms",
+    "explicit",
+    "tempo",
+    "energy",
+    "danceability",
+    "valence",
+    "acousticness",
+    "instrumentalness",
+    "liveness",
+    "loudness",
+    "speechiness",
+    "similarity"
+  ]
+}

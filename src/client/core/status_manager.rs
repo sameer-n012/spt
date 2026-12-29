@@ -3,11 +3,11 @@ use crate::client::local_api_proxy::ApiProxy;
 #[derive(Debug)]
 pub struct StatusManager<'a> {
     #[allow(dead_code)] // TODO remove when implemented
-    api_manager: &'a mut ApiProxy,
+    api_manager: &'a ApiProxy,
 }
 
 impl<'a> StatusManager<'a> {
-    pub fn new(api_manager: &'a mut ApiProxy) -> Self {
+    pub fn new(api_manager: &'a ApiProxy) -> Self {
         return StatusManager { api_manager };
     }
 }

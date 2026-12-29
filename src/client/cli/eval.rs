@@ -1,6 +1,8 @@
 use crate::client::cli::formatter;
 use crate::client::cli::names::{self, Names, Scope};
-use crate::client::cli::parser::{Arg, CommandNode, Expr, Op};
+use crate::client::cli::parser::{
+    parse, tokenize, verify_flags, Arg, CommandNode, Expr, Op, ParseError,
+};
 use crate::client::core::items::{self, Item};
 use crate::client::core::keys::{self, KEYS};
 use crate::client::core::playlist_manager::{PlaylistChange, SyncOp};
@@ -23,13 +25,13 @@ pub enum Kind {
     Action,    // no items, standalone only
 }
 
-// one command: its own flags (item commands also get OUTPUT_FLAGS) and its help text
-struct Spec {
-    name: &'static str,
-    kind: Kind,
-    flags: &'static [&'static str],
-    usage: &'static str,
-    about: &'static str,
+// command, flags (item commands also get OUTPUT_FLAGS) and its help text
+pub struct Spec {
+    pub name: &'static str,
+    pub kind: Kind,
+    flags: &'static [&'static str], // command_flags() gives all of them
+    pub usage: &'static str,
+    pub about: &'static str,
 }
 
 const fn spec(
@@ -50,7 +52,7 @@ const fn spec(
 
 const LOCAL: &[&str] = &["--local", "--remote"];
 
-const COMMANDS: &[Spec] = &[
+pub const COMMANDS: &[Spec] = &[
     spec("now", Kind::Source, &[], "now", "The item that plays now."),
     spec(
         "recent",
@@ -293,7 +295,8 @@ Operators: a > b (then: pipe), a | b (or: union), a + b (cat: concat),
 Item commands print with -h (names, default), -i (uris) or -l (long).
 Give items by uri, playlist id or exact name (your playlists, then recent, then search);
   words next to each other are one name, so quote each one: queue_add \"Song A\" \"Song B\".
-Type `help <command>` for its usage, `exit` or `quit` to leave.";
+Type `help <command>` for its usage, `exit` or `quit` to leave.
+The desktop app starts with `spt --gui` (or -g) from the shell.";
 
 // `help` lists all commands, `help <command>` shows one
 pub fn help(topic: Option<&str>) -> Result<String, String> {
@@ -336,51 +339,128 @@ pub fn help(topic: Option<&str>) -> Result<String, String> {
     return Ok(lines.join("\n"));
 }
 
-#[allow(async_fn_in_trait)]
-pub trait PlayerApi {
-    async fn now(&mut self) -> Result<Vec<Item>, String>;
-    async fn recent(&mut self, n: u8) -> Result<Vec<Item>, String>;
-    async fn queue(&mut self) -> Result<Vec<Item>, String>;
-    async fn devices(&mut self) -> Result<Vec<Item>, String>;
-    async fn queue_add(&mut self, uris: &[String]) -> Result<String, String>;
-    async fn transfer(&mut self, device_id: &str, name: &str) -> Result<String, String>;
-    async fn action(&mut self, name: &str, args: &[String]) -> Result<String, String>;
-    async fn search(&mut self, query: &str, types: &[String], n: u8) -> Result<Vec<Item>, String>;
-    async fn lookup(&mut self, uri: &str) -> Result<Item, String>; // one item of any spotify type
-    async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String>; // playlist or album items ny uri
-    async fn playlists(&mut self, ours: bool) -> Result<Vec<Item>, String>; // spotify, then local
-    async fn audio_features(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String>;
-    async fn play_stats(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String>;
-    async fn playlist(&mut self, change: &PlaylistChange, local: bool) -> Result<String, String>;
-    async fn sync(&mut self, op: &SyncOp, playlists: Option<&[String]>) -> Result<String, String>;
+// a request's result. send so a caller can evaluate on any thread (the gui does)
+pub trait Reply<T>: Future<Output = Result<T, String>> + Send {}
+impl<T, F: Future<Output = Result<T, String>> + Send> Reply<T> for F {}
+
+// takes &self, so that several requests can run at the same time.
+// implementations can use `async fn`
+pub trait PlayerApi: Sync {
+    fn now(&self) -> impl Reply<Vec<Item>>;
+    fn recent(&self, n: u8) -> impl Reply<Vec<Item>>;
+    fn queue(&self) -> impl Reply<Vec<Item>>;
+    fn devices(&self) -> impl Reply<Vec<Item>>;
+    fn queue_add(&self, uris: &[String]) -> impl Reply<String>;
+    fn transfer(&self, device_id: &str, name: &str) -> impl Reply<String>;
+    fn action(&self, name: &str, args: &[String]) -> impl Reply<String>;
+    fn search(&self, query: &str, types: &[String], n: u8) -> impl Reply<Vec<Item>>;
+    fn lookup(&self, uri: &str) -> impl Reply<Item>; // one item of any spotify type
+    fn expand(&self, uri: &str) -> impl Reply<Vec<Item>>; // playlist or album items by uri
+    fn playlists(&self, ours: bool) -> impl Reply<Vec<Item>>; // spotify, then local
+    fn audio_features(&self, uris: &[String]) -> impl Reply<HashMap<String, Value>>;
+    fn play_stats(&self, uris: &[String]) -> impl Reply<HashMap<String, Value>>;
+    fn playlist(&self, change: &PlaylistChange, local: bool) -> impl Reply<String>;
+    fn sync(&self, op: &SyncOp, playlists: Option<&[String]>) -> impl Reply<String>;
 }
 
-pub async fn eval<A: PlayerApi>(api: &mut A, expr: &Expr) -> Result<String, String> {
-    if let Expr::Command(cmd) = expr {
-        if kind(&cmd.name) == Some(Kind::Action) {
-            let args = item_args(api, cmd).await?;
-            if cmd.name.starts_with("playlist_") {
-                return playlist_action(api, cmd, &args).await;
-            }
-            if matches!(cmd.name.as_str(), "push" | "pending" | "discard") {
-                return sync_action(api, cmd, &args).await;
-            }
-            return api.action(&cmd.name, &args).await;
+// one part of the top-level pipe chain and the items it gave
+#[derive(Debug, Clone)]
+pub struct Step {
+    pub expr: Expr,
+    pub items: Vec<Item>,
+}
+
+// result of a line - an action has a message and no steps
+#[derive(Debug, Clone, Default)]
+pub struct Outcome {
+    pub steps: Vec<Step>,
+    pub messages: Vec<String>, // from sinks and actions, in order
+}
+
+impl Outcome {
+    // the cli output
+    pub fn text(&self) -> String {
+        let Some(step) = self.steps.last() else {
+            return self.messages.join("\n");
+        };
+        let last = last_command(&step.expr);
+        if kind(&last.name) == Some(Kind::Sink) {
+            return self.messages.join("\n");
         }
+        return format_items(&step.items, output_flag(last));
+    }
+}
+
+pub fn parse_line(input: &str) -> Result<Expr, String> {
+    let flags = command_flags();
+    let commands: HashSet<String> = flags.keys().cloned().collect();
+    let error = |e: ParseError| match e {
+        ParseError::UnknownCommand(_) => format!("Error: {}, type help for a list", e),
+        _ => format!("Error: {}", e),
+    };
+    let expr = parse(&tokenize(input).map_err(error)?, &commands).map_err(error)?;
+    verify_flags(&expr, &flags).map_err(error)?;
+    return Ok(expr);
+}
+
+pub async fn eval<A: PlayerApi>(api: &A, expr: &Expr) -> Result<Outcome, String> {
+    if let Some(cmd) = as_action(expr) {
+        return Ok(Outcome {
+            messages: vec![run_action(api, cmd).await?],
+            ..Default::default()
+        });
     }
     check_no_actions(expr)?;
 
-    let mut messages = Vec::new();
-    let items = eval_expr(api, expr, Vec::new(), &mut messages).await?;
-
-    let last = last_command(expr);
-    if kind(&last.name) == Some(Kind::Sink) {
-        return Ok(messages.join("\n"));
+    let mut outcome = Outcome::default();
+    let mut items = Vec::new();
+    for part in pipe_steps(expr) {
+        items = eval_expr(api, part, items, &mut outcome.messages, true).await?;
+        outcome.steps.push(Step {
+            expr: part.clone(),
+            items: items.clone(),
+        });
     }
-    return Ok(format_items(&items, output_flag(last)));
+    return Ok(outcome);
 }
 
-fn check_no_actions(expr: &Expr) -> Result<(), String> {
+pub fn as_action(expr: &Expr) -> Option<&CommandNode> {
+    return match expr {
+        Expr::Command(cmd) if kind(&cmd.name) == Some(Kind::Action) => Some(cmd),
+        _ => None,
+    };
+}
+
+async fn run_action<A: PlayerApi>(api: &A, cmd: &CommandNode) -> Result<String, String> {
+    let args = item_args(api, cmd).await?;
+    if cmd.name.starts_with("playlist_") {
+        return playlist_action(api, cmd, &args).await;
+    }
+    if matches!(cmd.name.as_str(), "push" | "pending" | "discard") {
+        return sync_action(api, cmd, &args).await;
+    }
+    return api.action(&cmd.name, &args).await;
+}
+
+pub fn pipe_steps(expr: &Expr) -> Vec<&Expr> {
+    return match expr {
+        Expr::Binary(Op::Pipe, lhs, rhs) => {
+            let mut steps = pipe_steps(lhs);
+            steps.extend(pipe_steps(rhs));
+            steps
+        }
+        _ => vec![expr],
+    };
+}
+
+pub fn has_sink(expr: &Expr) -> bool {
+    return match expr {
+        Expr::Binary(_, lhs, rhs) => has_sink(lhs) || has_sink(rhs),
+        Expr::Command(cmd) => kind(&cmd.name) == Some(Kind::Sink),
+    };
+}
+
+pub fn check_no_actions(expr: &Expr) -> Result<(), String> {
     match expr {
         Expr::Binary(_, lhs, rhs) => {
             check_no_actions(lhs)?;
@@ -401,24 +481,27 @@ fn last_command(expr: &Expr) -> &CommandNode {
     }
 }
 
-fn eval_expr<'a, A: PlayerApi>(
-    api: &'a mut A,
+// without run_sinks, sinks do nothing and pass on their input
+pub(super) fn eval_expr<'a, A: PlayerApi>(
+    api: &'a A,
     expr: &'a Expr,
     input: Vec<Item>,
     messages: &'a mut Vec<String>,
-) -> Pin<Box<dyn Future<Output = Result<Vec<Item>, String>> + 'a>> {
+    run_sinks: bool,
+) -> Pin<Box<dyn Future<Output = Result<Vec<Item>, String>> + Send + 'a>> {
     Box::pin(async move {
         match expr {
+            Expr::Command(cmd) if !run_sinks && kind(&cmd.name) == Some(Kind::Sink) => Ok(input),
             Expr::Command(cmd) => run_command(api, cmd, input, messages).await,
             Expr::Binary(Op::Pipe, lhs, rhs) => {
-                let left = eval_expr(api, lhs, input, messages).await?;
-                eval_expr(api, rhs, left, messages).await
+                let left = eval_expr(api, lhs, input, messages, run_sinks).await?;
+                eval_expr(api, rhs, left, messages, run_sinks).await
             }
 
             // both operands get same input
             Expr::Binary(op, lhs, rhs) => {
-                let left = eval_expr(api, lhs, input.clone(), messages).await?;
-                let right = eval_expr(api, rhs, input, messages).await?;
+                let left = eval_expr(api, lhs, input.clone(), messages, run_sinks).await?;
+                let right = eval_expr(api, rhs, input, messages, run_sinks).await?;
                 Ok(match op {
                     Op::Union => items::union(left, right),
                     Op::Cat => items::cat(left, right),
@@ -432,7 +515,7 @@ fn eval_expr<'a, A: PlayerApi>(
 }
 
 async fn run_command<A: PlayerApi>(
-    api: &mut A,
+    api: &A,
     cmd: &CommandNode,
     input: Vec<Item>,
     messages: &mut Vec<String>,
@@ -670,7 +753,7 @@ fn focus(values: &[(String, String)]) -> Result<f64, String> {
 }
 
 async fn tracks_with_features<A: PlayerApi>(
-    api: &mut A,
+    api: &A,
     items: Vec<Item>,
     skip_missing: bool,
 ) -> Result<Vec<Item>, String> {
@@ -694,7 +777,7 @@ fn data_of(items: &[Item]) -> Vec<&Value> {
 // input sorted by similarity to the reference tracks, highest first
 // items with none are last
 async fn closest<A: PlayerApi>(
-    api: &mut A,
+    api: &A,
     cmd: &CommandNode,
     input: Vec<Item>,
     args: &[String],
@@ -728,7 +811,7 @@ async fn closest<A: PlayerApi>(
 }
 
 async fn similarity_message<A: PlayerApi>(
-    api: &mut A,
+    api: &A,
     cmd: &CommandNode,
     input: &[Item],
     args: &[String],
@@ -777,7 +860,7 @@ async fn similarity_message<A: PlayerApi>(
 
 // playlist_dedupe / playlist_delete <playlist uris>, stops at the first error
 async fn playlist_action<A: PlayerApi>(
-    api: &mut A,
+    api: &A,
     cmd: &CommandNode,
     args: &[String],
 ) -> Result<String, String> {
@@ -804,7 +887,7 @@ async fn playlist_action<A: PlayerApi>(
 // push / pending / discard <playlist uris> | --all
 // --all is required for every playlist, so a bare `discard` can't drop everything
 async fn sync_action<A: PlayerApi>(
-    api: &mut A,
+    api: &A,
     cmd: &CommandNode,
     args: &[String],
 ) -> Result<String, String> {
@@ -847,7 +930,7 @@ fn is_playlist(uri: &str) -> bool {
 // input followed by the uri args, playlists/albums/shows expanded
 // then all must be tracks or episodes
 async fn playable<A: PlayerApi>(
-    api: &mut A,
+    api: &A,
     cmd: &CommandNode,
     input: Vec<Item>,
     uris: &[String],
@@ -871,10 +954,7 @@ fn is_container(uri: &str) -> bool {
 }
 
 // playlists/albums/shows replaced by their items
-async fn expand_containers<A: PlayerApi>(
-    api: &mut A,
-    items: Vec<Item>,
-) -> Result<Vec<Item>, String> {
+async fn expand_containers<A: PlayerApi>(api: &A, items: Vec<Item>) -> Result<Vec<Item>, String> {
     let mut result = Vec::new();
     for item in items {
         if is_container(&item.id) {
@@ -890,7 +970,7 @@ fn ids(items: &[Item]) -> Vec<String> {
     return items.iter().map(|i| i.id.clone()).collect();
 }
 
-async fn find_device<A: PlayerApi>(api: &mut A, wanted: &str) -> Result<(String, String), String> {
+async fn find_device<A: PlayerApi>(api: &A, wanted: &str) -> Result<(String, String), String> {
     // an id match comes before a name match (name case ignored)
     let devices = api.devices().await?;
     return names::find(&devices, &device_id(wanted))
@@ -913,7 +993,7 @@ fn device_name(item: &Item) -> String {
 
 // input followed by the items given as uri args, with data infilled
 async fn with_args<A: PlayerApi>(
-    api: &mut A,
+    api: &A,
     input: Vec<Item>,
     args: &[String],
 ) -> Result<Vec<Item>, String> {
@@ -924,7 +1004,7 @@ async fn with_args<A: PlayerApi>(
 
 // items without data infilled
 // playlists/albums/shows expand to their items, tracks/episodes are looked up
-async fn resolve<A: PlayerApi>(api: &mut A, items: Vec<Item>) -> Result<Vec<Item>, String> {
+async fn resolve<A: PlayerApi>(api: &A, items: Vec<Item>) -> Result<Vec<Item>, String> {
     let mut result = Vec::new();
     for item in items {
         if item.data.is_some() {
@@ -948,7 +1028,7 @@ async fn resolve<A: PlayerApi>(api: &mut A, items: Vec<Item>) -> Result<Vec<Item
 }
 
 // adds audio features
-async fn add_features<A: PlayerApi>(api: &mut A, items: &mut [Item]) -> Result<(), String> {
+async fn add_features<A: PlayerApi>(api: &A, items: &mut [Item]) -> Result<(), String> {
     let mut uris = Vec::new();
     for item in items.iter() {
         let missing = item
@@ -971,9 +1051,9 @@ async fn add_features<A: PlayerApi>(api: &mut A, items: &mut [Item]) -> Result<(
     return Ok(());
 }
 
-fn takes_value(cmd: &CommandNode, flag: &str) -> bool {
+pub fn takes_value(command: &str, flag: &str) -> bool {
     return matches!(flag, "--by" | "--name" | "--type" | "-n" | "--focus")
-        || (cmd.name == "filter" && flag.starts_with("--"));
+        || (command == "filter" && flag.starts_with("--"));
 }
 
 fn last_value<'a>(values: &'a [(String, String)], flag: &str) -> Option<&'a str> {
@@ -1001,7 +1081,7 @@ fn arg_scopes(name: &str) -> Option<(Scope, Scope)> {
 }
 
 // the plain args, with item names turned into uris
-async fn item_args<A: PlayerApi>(api: &mut A, cmd: &CommandNode) -> Result<Vec<String>, String> {
+async fn item_args<A: PlayerApi>(api: &A, cmd: &CommandNode) -> Result<Vec<String>, String> {
     let (plain, _) = split(cmd)?;
     let Some((first, rest)) = arg_scopes(&cmd.name) else {
         return Ok(plain.iter().map(|a| a.text.clone()).collect());
@@ -1029,7 +1109,7 @@ fn split(cmd: &CommandNode) -> Result<(Vec<&Arg>, Vec<(String, String)>), String
     while let Some(arg) = args.next() {
         if !arg.is_flag() {
             plain.push(arg);
-        } else if takes_value(cmd, &arg.text) {
+        } else if takes_value(&cmd.name, &arg.text) {
             match args.next() {
                 Some(value) if !value.is_flag() => {
                     values.push((arg.text.clone(), value.text.clone()))
@@ -1106,11 +1186,10 @@ fn format_item(item: &Item, format: Format) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::client::cli::parser::{parse, tokenize, verify_flags};
     use serde_json::json;
-    use std::collections::HashSet;
+    use std::sync::Mutex;
 
     fn track(id: &str) -> Item {
         let data = json!({"type": "track", "uri": format!("spotify:track:{}", id),
@@ -1125,16 +1204,28 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct FakeApi {
+    pub struct FakeApi {
         fail_recent: bool,
-        calls: Vec<String>,
+        log: Mutex<Vec<String>>,
+    }
+
+    impl FakeApi {
+        fn call(&self, call: String) {
+            self.log.lock().unwrap().push(call);
+        }
+        pub fn calls(&self) -> Vec<String> {
+            return self.log.lock().unwrap().clone();
+        }
+        pub fn clear(&self) {
+            self.log.lock().unwrap().clear();
+        }
     }
 
     impl PlayerApi for FakeApi {
-        async fn now(&mut self) -> Result<Vec<Item>, String> {
+        async fn now(&self) -> Result<Vec<Item>, String> {
             return Ok(vec![track("a")]);
         }
-        async fn recent(&mut self, n: u8) -> Result<Vec<Item>, String> {
+        async fn recent(&self, n: u8) -> Result<Vec<Item>, String> {
             if self.fail_recent {
                 return Err("Error: recent failed".to_string());
             }
@@ -1144,37 +1235,30 @@ mod tests {
                 .map(|id| track(id))
                 .collect());
         }
-        async fn queue(&mut self) -> Result<Vec<Item>, String> {
+        async fn queue(&self) -> Result<Vec<Item>, String> {
             return Ok(vec![track("b"), track("d")]);
         }
-        async fn devices(&mut self) -> Result<Vec<Item>, String> {
+        async fn devices(&self) -> Result<Vec<Item>, String> {
             return Ok(vec![device("d1", "Living Room"), device("d2", "Phone")]);
         }
-        async fn queue_add(&mut self, uris: &[String]) -> Result<String, String> {
-            self.calls.push(format!("queue_add {}", uris.join(" ")));
+        async fn queue_add(&self, uris: &[String]) -> Result<String, String> {
+            self.call(format!("queue_add {}", uris.join(" ")));
             return Ok(format!("Added {} to queue.", uris.len()));
         }
-        async fn transfer(&mut self, device_id: &str, name: &str) -> Result<String, String> {
-            self.calls.push(format!("transfer {}", device_id));
+        async fn transfer(&self, device_id: &str, name: &str) -> Result<String, String> {
+            self.call(format!("transfer {}", device_id));
             return Ok(format!("Changing playback device to {}", name));
         }
-        async fn action(&mut self, name: &str, args: &[String]) -> Result<String, String> {
-            self.calls
-                .push(format!("{} {}", name, args.join(" ")).trim().to_string());
+        async fn action(&self, name: &str, args: &[String]) -> Result<String, String> {
+            self.call(format!("{} {}", name, args.join(" ")).trim().to_string());
             return Ok(format!("ran {}", name));
         }
-        async fn lookup(&mut self, uri: &str) -> Result<Item, String> {
+        async fn lookup(&self, uri: &str) -> Result<Item, String> {
             let id = uri.strip_prefix("spotify:track:").ok_or("not a track")?;
             return Ok(track(id));
         }
-        async fn search(
-            &mut self,
-            query: &str,
-            types: &[String],
-            n: u8,
-        ) -> Result<Vec<Item>, String> {
-            self.calls
-                .push(format!("search {} [{}] {}", query, types.join(","), n));
+        async fn search(&self, query: &str, types: &[String], n: u8) -> Result<Vec<Item>, String> {
+            self.call(format!("search {} [{}] {}", query, types.join(","), n));
             let mut found: Vec<Item> = Vec::new();
             if types.iter().any(|t| t == "track") {
                 found.extend((0..n).map(|i| track(&format!("s{}", i))));
@@ -1191,13 +1275,13 @@ mod tests {
             return Ok(found);
         }
         // playlist p = b c a
-        async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String> {
-            self.calls.push(format!("expand {}", uri));
+        async fn expand(&self, uri: &str) -> Result<Vec<Item>, String> {
+            self.call(format!("expand {}", uri));
             return Ok(vec![track("b"), track("c"), track("a")]);
         }
         // a has play data, others none
-        async fn play_stats(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String> {
-            self.calls.push(format!("play_stats {}", uris.join(" ")));
+        async fn play_stats(&self, uris: &[String]) -> Result<HashMap<String, Value>, String> {
+            self.call(format!("play_stats {}", uris.join(" ")));
             let a = "spotify:track:a".to_string();
             return Ok(uris
                 .iter()
@@ -1211,11 +1295,8 @@ mod tests {
                 .collect());
         }
         // a 120 bpm, b 90 bpm, others unknown
-        async fn audio_features(
-            &mut self,
-            uris: &[String],
-        ) -> Result<HashMap<String, Value>, String> {
-            self.calls.push(format!("audio_features {}", uris.len()));
+        async fn audio_features(&self, uris: &[String]) -> Result<HashMap<String, Value>, String> {
+            self.call(format!("audio_features {}", uris.len()));
             let tempo = |id: &str| json!({"tempo": if id.ends_with('a') { 120 } else { 90 }});
             return Ok(uris
                 .iter()
@@ -1223,26 +1304,18 @@ mod tests {
                 .map(|u| (u.clone(), tempo(u)))
                 .collect());
         }
-        async fn playlist(
-            &mut self,
-            change: &PlaylistChange,
-            local: bool,
-        ) -> Result<String, String> {
+        async fn playlist(&self, change: &PlaylistChange, local: bool) -> Result<String, String> {
             let suffix = if local { " local" } else { "" };
-            self.calls.push(format!("{:?}{}", change, suffix));
+            self.call(format!("{:?}{}", change, suffix));
             return Ok("changed".to_string());
         }
-        async fn sync(
-            &mut self,
-            op: &SyncOp,
-            playlists: Option<&[String]>,
-        ) -> Result<String, String> {
-            self.calls.push(format!("{:?} {:?}", op, playlists));
+        async fn sync(&self, op: &SyncOp, playlists: Option<&[String]>) -> Result<String, String> {
+            self.call(format!("{:?} {:?}", op, playlists));
             return Ok("synced".to_string());
         }
         // spotify playlist p, then local playlist 1
-        async fn playlists(&mut self, ours: bool) -> Result<Vec<Item>, String> {
-            self.calls.push(format!("playlists ours={}", ours));
+        async fn playlists(&self, ours: bool) -> Result<Vec<Item>, String> {
+            self.call(format!("playlists ours={}", ours));
             let playlist = |uri: &str, name: &str| {
                 Item::new(
                     uri,
@@ -1258,29 +1331,29 @@ mod tests {
 
     #[tokio::test]
     async fn playlists_source() {
-        let mut api = FakeApi::default();
+        let api = FakeApi::default();
         let ids = |out: String| -> Vec<String> { out.lines().map(String::from).collect() };
         assert_eq!(
-            ids(run(&mut api, "playlists -i").await.unwrap()),
+            ids(run(&api, "playlists -i").await.unwrap()),
             ["spotify:playlist:p", "spt:playlist:1"]
         );
         assert_eq!(
-            ids(run(&mut api, "playlists --local -i").await.unwrap()),
+            ids(run(&api, "playlists --local -i").await.unwrap()),
             ["spt:playlist:1"]
         );
         assert_eq!(
-            ids(run(&mut api, "playlists --remote --ours -i").await.unwrap()),
+            ids(run(&api, "playlists --remote --ours -i").await.unwrap()),
             ["spotify:playlist:p"]
         );
         assert_eq!(
-            ids(run(&mut api, "playlists > filter --name road -i")
+            ids(run(&api, "playlists > filter --name road -i")
                 .await
                 .unwrap()),
             ["spotify:playlist:p"]
         );
-        assert!(run(&mut api, "playlists --local --remote").await.is_err());
+        assert!(run(&api, "playlists --local --remote").await.is_err());
         assert_eq!(
-            api.calls,
+            api.calls(),
             [
                 "playlists ours=false",
                 "playlists ours=false",
@@ -1292,14 +1365,14 @@ mod tests {
 
     #[tokio::test]
     async fn push_pending_discard() {
-        let mut api = FakeApi::default();
-        run(&mut api, "push --all --ours").await.unwrap();
-        run(&mut api, "pending spt:playlist:2 spotify:playlist:p")
+        let api = FakeApi::default();
+        run(&api, "push --all --ours").await.unwrap();
+        run(&api, "pending spt:playlist:2 spotify:playlist:p")
             .await
             .unwrap();
-        run(&mut api, "discard spt:playlist:2").await.unwrap();
+        run(&api, "discard spt:playlist:2").await.unwrap();
         assert_eq!(
-            api.calls,
+            api.calls(),
             [
                 "Push { ours: true } None",
                 "Pending Some([\"spt:playlist:2\", \"spotify:playlist:p\"])",
@@ -1307,7 +1380,7 @@ mod tests {
             ]
         );
 
-        api.calls.clear();
+        api.clear();
         for bad in [
             "discard",
             "push spt:playlist:2 --all",
@@ -1315,9 +1388,9 @@ mod tests {
             "discard --all --ours",
             "now > push --all",
         ] {
-            assert!(run(&mut api, bad).await.is_err(), "{}", bad);
+            assert!(run(&api, bad).await.is_err(), "{}", bad);
         }
-        assert!(api.calls.is_empty());
+        assert!(api.calls().is_empty());
     }
 
     #[test]
@@ -1346,83 +1419,94 @@ mod tests {
         assert!(help(Some("foo")).unwrap_err().contains("type help"));
     }
 
-    async fn run(api: &mut FakeApi, input: &str) -> Result<String, String> {
-        let flags = command_flags();
-        let commands: HashSet<String> = flags.keys().cloned().collect();
-        let expr = parse(&tokenize(input).unwrap(), &commands).map_err(|e| e.to_string())?;
-        verify_flags(&expr, &flags).map_err(|e| e.to_string())?;
-        return eval(api, &expr).await;
+    async fn run(api: &FakeApi, input: &str) -> Result<String, String> {
+        return Ok(eval(api, &parse_line(input)?).await?.text());
+    }
+
+    #[tokio::test]
+    async fn outcome_has_steps_and_messages() {
+        let api = FakeApi::default();
+        let line = parse_line("recent 2 | now > (queue_add > head -n 1) > info").unwrap();
+        let outcome = eval(&api, &line).await.unwrap();
+        let steps: Vec<String> = outcome.steps.iter().map(|s| s.expr.to_string()).collect();
+        assert_eq!(steps, ["recent 2 | now", "queue_add", "head -n 1", "info"]);
+        let counts: Vec<usize> = outcome.steps.iter().map(|s| s.items.len()).collect();
+        assert_eq!(counts, [2, 2, 1, 1]);
+        assert_eq!(outcome.messages[0], "Added 2 to queue.");
+        assert_eq!(outcome.messages.len(), 2);
+
+        let action = eval(&api, &parse_line("next").unwrap()).await.unwrap();
+        assert!(action.steps.is_empty());
+        assert_eq!(action.text(), "ran next");
+        assert!(parse_line("nope").unwrap_err().contains("type help"));
     }
 
     #[tokio::test]
     async fn output_formats() {
-        let mut api = FakeApi::default();
+        let api = FakeApi::default();
         assert_eq!(
-            run(&mut api, "recent 2").await.unwrap(),
+            run(&api, "recent 2").await.unwrap(),
             "\"A\" - Album by Artist\n\"B\" - Album by Artist"
         );
         assert_eq!(
-            run(&mut api, "recent 2 -i").await.unwrap(),
+            run(&api, "recent 2 -i").await.unwrap(),
             "spotify:track:a\nspotify:track:b"
         );
         assert_eq!(
-            run(&mut api, "devices -i").await.unwrap(),
+            run(&api, "devices -i").await.unwrap(),
             "device:d1\ndevice:d2"
         );
+        assert_eq!(run(&api, "devices").await.unwrap(), "Living Room\nPhone");
         assert_eq!(
-            run(&mut api, "devices").await.unwrap(),
-            "Living Room\nPhone"
-        );
-        assert_eq!(
-            run(&mut api, "devices -l").await.unwrap().lines().next(),
+            run(&api, "devices -l").await.unwrap().lines().next(),
             Some("Living Room (Computer, active, 40%, device:d1)")
         );
         // only the last command's flag matters
         assert_eq!(
-            run(&mut api, "now -l > now -i").await.unwrap(),
+            run(&api, "now -l > now -i").await.unwrap(),
             "spotify:track:a\nspotify:track:a"
         );
     }
 
     #[tokio::test]
     async fn set_operators_and_pipes() {
-        let mut api = FakeApi::default();
+        let api = FakeApi::default();
         let ids = |s: Result<String, String>| s.unwrap().replace('\n', " ");
         // recent 4 = a b c a, queue = b d
         assert_eq!(
-            ids(run(&mut api, "recent 4 | queue -i").await),
+            ids(run(&api, "recent 4 | queue -i").await),
             "spotify:track:a spotify:track:b spotify:track:c spotify:track:a spotify:track:d"
         );
         assert_eq!(
-            ids(run(&mut api, "recent 4 & queue -i").await),
+            ids(run(&api, "recent 4 & queue -i").await),
             "spotify:track:b"
         );
         assert_eq!(
-            ids(run(&mut api, "recent 4 minus now -i").await),
+            ids(run(&api, "recent 4 minus now -i").await),
             "spotify:track:b spotify:track:c spotify:track:a"
         );
         assert_eq!(
-            ids(run(&mut api, "now > queue -i").await),
+            ids(run(&api, "now > queue -i").await),
             "spotify:track:a spotify:track:b spotify:track:d"
         );
     }
 
     #[tokio::test]
     async fn sinks() {
-        let mut api = FakeApi::default();
+        let api = FakeApi::default();
         assert_eq!(
-            run(&mut api, "recent 2 > queue_add").await.unwrap(),
+            run(&api, "recent 2 > queue_add").await.unwrap(),
             "Added 2 to queue."
         );
         assert_eq!(
-            run(&mut api, "devices > device").await.unwrap(),
+            run(&api, "devices > device").await.unwrap(),
             "Changing playback device to Living Room"
         );
-        run(&mut api, "device Phone").await.unwrap();
-        run(&mut api, "device device:d1").await.unwrap();
-        run(&mut api, "device d2").await.unwrap();
+        run(&api, "device Phone").await.unwrap();
+        run(&api, "device device:d1").await.unwrap();
+        run(&api, "device d2").await.unwrap();
         assert_eq!(
-            api.calls,
+            api.calls(),
             [
                 "queue_add spotify:track:a spotify:track:b",
                 "transfer d1",
@@ -1431,48 +1515,45 @@ mod tests {
                 "transfer d2"
             ]
         );
-        assert!(run(&mut api, "device Kitchen").await.is_err());
+        assert!(run(&api, "device Kitchen").await.is_err());
     }
 
     // names: own playlists/devices (id first), then recent, then search
     #[tokio::test]
     async fn names_instead_of_uris() {
-        let mut api = FakeApi::default();
+        let api = FakeApi::default();
         let ids = |out: String| -> Vec<String> { out.lines().map(String::from).collect() };
         // playlist name (case ignored) and playlist id, words next to each other are one name
+        assert_eq!(ids(run(&api, "list -i road trip").await.unwrap()).len(), 3);
         assert_eq!(
-            ids(run(&mut api, "list -i road trip").await.unwrap()).len(),
-            3
-        );
-        assert_eq!(
-            api.calls,
+            api.calls(),
             ["playlists ours=false", "expand spotify:playlist:p"]
         );
-        api.calls.clear();
+        api.clear();
         assert_eq!(
-            run(&mut api, "list -i p").await.unwrap(),
+            run(&api, "list -i p").await.unwrap(),
             "spotify:track:b\nspotify:track:c\nspotify:track:a"
         );
         // recent (tracks are named by their id in upper case), then search
         assert_eq!(
-            run(&mut api, "unique -i c \"s3\"").await.unwrap(),
+            run(&api, "unique -i c \"s3\"").await.unwrap(),
             "spotify:track:c\nspotify:track:s3"
         );
-        assert!(api.calls.iter().any(|c| c.starts_with("search s3 ")));
-        assert!(!api.calls.iter().any(|c| c.starts_with("search c ")));
-        assert!(run(&mut api, "queue_add no such song")
+        assert!(api.calls().iter().any(|c| c.starts_with("search s3 ")));
+        assert!(!api.calls().iter().any(|c| c.starts_with("search c ")));
+        assert!(run(&api, "queue_add no such song")
             .await
             .unwrap_err()
             .contains("nothing named `no such song`"));
 
         // playlist slots match own playlists only
-        api.calls.clear();
-        run(&mut api, "playlist_add Road Trip spotify:track:a")
+        api.clear();
+        run(&api, "playlist_add Road Trip spotify:track:a")
             .await
             .unwrap();
-        run(&mut api, "push draft").await.unwrap();
+        run(&api, "push draft").await.unwrap();
         assert_eq!(
-            api.calls,
+            api.calls(),
             [
                 "playlists ours=false".to_string(),
                 format!(
@@ -1486,56 +1567,50 @@ mod tests {
                 "Push { ours: false } Some([\"spt:playlist:1\"])".to_string(),
             ]
         );
-        assert!(run(&mut api, "playlist_dedupe Phone")
+        assert!(run(&api, "playlist_dedupe Phone")
             .await
             .unwrap_err()
             .contains("no playlist named `Phone`"));
         // devices: case ignored
-        run(&mut api, "device phone").await.unwrap();
-        assert_eq!(api.calls.last().unwrap(), "transfer d2");
+        run(&api, "device phone").await.unwrap();
+        assert_eq!(api.calls().last().unwrap(), "transfer d2");
     }
 
     #[tokio::test]
     async fn playlist_changes() {
-        let mut api = FakeApi::default();
+        let api = FakeApi::default();
         let (a, b) = ("spotify:track:a".to_string(), "spotify:track:b".to_string());
         let p = "spotify:playlist:p".to_string();
 
         // sinks pass their items on, a multi-word name comes from one-shot word splitting
         assert_eq!(
             run(
-                &mut api,
+                &api,
                 "recent 1 > create_playlist --name My Mix spotify:track:b -i"
             )
             .await
             .unwrap(),
             "changed"
         );
-        run(&mut api, "create_playlist --name \"x y\" --public")
+        run(&api, "create_playlist --name \"x y\" --public")
             .await
             .unwrap();
-        run(
-            &mut api,
-            "recent 2 > playlist_add spotify:playlist:p --remote",
-        )
-        .await
-        .unwrap();
-        run(
-            &mut api,
-            "playlist_remove spotify:playlist:p spotify:track:a",
-        )
-        .await
-        .unwrap();
+        run(&api, "recent 2 > playlist_add spotify:playlist:p --remote")
+            .await
+            .unwrap();
+        run(&api, "playlist_remove spotify:playlist:p spotify:track:a")
+            .await
+            .unwrap();
         assert_eq!(
             run(
-                &mut api,
+                &api,
                 "playlist_dedupe spotify:playlist:p spotify:playlist:q"
             )
             .await
             .unwrap(),
             "changed\nchanged"
         );
-        run(&mut api, "playlist_delete spotify:playlist:p")
+        run(&api, "playlist_delete spotify:playlist:p")
             .await
             .unwrap();
         let expected = [
@@ -1566,20 +1641,20 @@ mod tests {
             PlaylistChange::Delete { playlist: p },
         ];
         let expected: Vec<String> = expected.iter().map(|c| format!("{:?}", c)).collect();
-        assert_eq!(api.calls, expected);
+        assert_eq!(api.calls(), expected);
 
-        api.calls.clear();
+        api.clear();
         let l = "spt:playlist:3".to_string();
-        run(&mut api, "create_playlist --name x --local spt:track:z")
+        run(&api, "create_playlist --name x --local spt:track:z")
             .await
             .unwrap_err();
-        run(&mut api, "now > create_playlist --name x --local")
+        run(&api, "now > create_playlist --name x --local")
             .await
             .unwrap();
-        run(&mut api, "now > playlist_add spt:playlist:3 --local")
+        run(&api, "now > playlist_add spt:playlist:3 --local")
             .await
             .unwrap();
-        run(&mut api, "playlist_delete spt:playlist:3 --local")
+        run(&api, "playlist_delete spt:playlist:3 --local")
             .await
             .unwrap();
         let expected = [
@@ -1595,10 +1670,10 @@ mod tests {
             PlaylistChange::Delete { playlist: l },
         ];
         let expected: Vec<String> = expected.iter().map(|c| format!("{:?} local", c)).collect();
-        assert_eq!(api.calls, expected);
+        assert_eq!(api.calls(), expected);
 
         // nothing reaches api on bad input
-        api.calls.clear();
+        api.clear();
         for bad in [
             "create_playlist",
             "create_playlist --name x --local --remote",
@@ -1612,32 +1687,32 @@ mod tests {
             "playlist_delete spotify:playlist:p spotify:album:x",
             "now > playlist_delete spotify:playlist:p",
         ] {
-            assert!(run(&mut api, bad).await.is_err(), "{}", bad);
+            assert!(run(&api, bad).await.is_err(), "{}", bad);
         }
-        assert!(api.calls.is_empty());
+        assert!(api.calls().is_empty());
     }
 
     #[tokio::test]
     async fn search_source() {
-        let mut api = FakeApi::default();
+        let api = FakeApi::default();
         assert_eq!(
-            run(&mut api, "search joy division -n 2 --type track,album")
+            run(&api, "search joy division -n 2 --type track,album")
                 .await
                 .unwrap(),
             "\"S0\" - Album by Artist\n\"S1\" - Album by Artist\n\"LP\" by Band"
         );
         assert_eq!(
-            run(&mut api, "now > search --type track -n 1 \"love will\" -i")
+            run(&api, "now > search --type track -n 1 \"love will\" -i")
                 .await
                 .unwrap(),
             "spotify:track:a\nspotify:track:s0"
         );
-        run(&mut api, "search \"x\"").await.unwrap();
-        run(&mut api, "search \"rock and\" roll --type track")
+        run(&api, "search \"x\"").await.unwrap();
+        run(&api, "search \"rock and\" roll --type track")
             .await
             .unwrap();
         assert_eq!(
-            api.calls,
+            api.calls(),
             [
                 "search joy division [track,album] 2",
                 "search love will [track] 1",
@@ -1646,7 +1721,7 @@ mod tests {
             ]
         );
 
-        api.calls.clear();
+        api.clear();
         for bad in [
             "search",
             "search \"\"",
@@ -1656,39 +1731,36 @@ mod tests {
             "search \"x\" -n 51",
             "search \"x\" -n",
         ] {
-            assert!(run(&mut api, bad).await.is_err(), "{}", bad);
+            assert!(run(&api, bad).await.is_err(), "{}", bad);
         }
-        assert!(api.calls.is_empty());
+        assert!(api.calls().is_empty());
     }
 
     #[tokio::test]
     async fn list_and_sinks_expand_containers() {
-        let mut api = FakeApi::default();
+        let api = FakeApi::default();
         let ids =
             |s: Result<String, String>| s.unwrap().replace("spotify:track:", "").replace('\n', " ");
         assert_eq!(
-            ids(run(&mut api, "search x --type album > list -i").await),
+            ids(run(&api, "search x --type album > list -i").await),
             "b c a"
         );
-        assert_eq!(ids(run(&mut api, "list spotify:show:s -i").await), "b c a");
+        assert_eq!(ids(run(&api, "list spotify:show:s -i").await), "b c a");
         assert_eq!(
-            ids(run(&mut api, "search x --type album > head -n 1 -i").await),
+            ids(run(&api, "search x --type album > head -n 1 -i").await),
             "spotify:album:x"
         );
-        run(&mut api, "search x --type track,album -n 1 > queue_add")
+        run(&api, "search x --type track,album -n 1 > queue_add")
             .await
             .unwrap();
-        run(&mut api, "queue_add spotify:playlist:p").await.unwrap();
+        run(&api, "queue_add spotify:playlist:p").await.unwrap();
         let p = "spotify:playlist:p";
-        run(
-            &mut api,
-            &format!("now > playlist_add {} spotify:show:s", p),
-        )
-        .await
-        .unwrap();
-        let calls: Vec<&String> = api
-            .calls
-            .iter()
+        run(&api, &format!("now > playlist_add {} spotify:show:s", p))
+            .await
+            .unwrap();
+        let calls: Vec<String> = api
+            .calls()
+            .into_iter()
             .filter(|c| !c.starts_with("search"))
             .collect();
         let added = PlaylistChange::Add {
@@ -1713,25 +1785,25 @@ mod tests {
         );
 
         // artists and devices still fail, before any expand
-        api.calls.clear();
+        api.clear();
         for bad in [
             "queue_add spotify:album:y spotify:artist:z",
             "search x --type artist > queue_add",
             "devices > create_playlist --name x",
         ] {
-            assert!(run(&mut api, bad).await.is_err(), "{}", bad);
+            assert!(run(&api, bad).await.is_err(), "{}", bad);
         }
-        assert!(api.calls.iter().all(|c| !c.starts_with("expand")));
+        assert!(api.calls().iter().all(|c| !c.starts_with("expand")));
     }
 
     #[tokio::test]
     async fn info_command() {
-        let mut api = FakeApi::default();
+        let api = FakeApi::default();
         assert_eq!(
-            run(&mut api, "info spotify:track:a").await.unwrap(),
+            run(&api, "info spotify:track:a").await.unwrap(),
             "\"A\" - Album by Artist\n  uri: spotify:track:a\n  artists: Artist\n  album: Album"
         );
-        let out = run(&mut api, "recent 2 > info --features").await.unwrap();
+        let out = run(&api, "recent 2 > info --features").await.unwrap();
         let blocks: Vec<&str> = out.split("\n\n").collect();
         assert_eq!(blocks.len(), 2);
         assert!(
@@ -1744,39 +1816,39 @@ mod tests {
             "{}",
             out
         );
-        api.calls.clear();
-        assert!(run(&mut api, "info spotify:playlist:p").await.is_err());
-        assert!(api.calls.iter().all(|c| !c.starts_with("expand")));
-        assert!(run(&mut api, "devices > info")
+        api.clear();
+        assert!(run(&api, "info spotify:playlist:p").await.is_err());
+        assert!(api.calls().iter().all(|c| !c.starts_with("expand")));
+        assert!(run(&api, "devices > info")
             .await
             .unwrap()
             .starts_with("Living Room (Computer, active, 40%, device:d1)\n\nPhone"));
         assert_eq!(
-            run(&mut api, "recent 2 > info > list -i").await.unwrap(),
+            run(&api, "recent 2 > info > list -i").await.unwrap(),
             "spotify:track:a\nspotify:track:b"
         );
     }
 
     #[tokio::test]
     async fn closest_command() {
-        let mut api = FakeApi::default();
+        let api = FakeApi::default();
         let ids =
             |s: Result<String, String>| s.unwrap().replace("spotify:track:", "").replace('\n', " ");
         let p = "list spotify:playlist:p"; // b c a
         assert_eq!(
             ids(run(
-                &mut api,
+                &api,
                 &format!("{} > closest spotify:track:a --skip-missing -i", p)
             )
             .await),
             "a b"
         );
         assert_eq!(
-            ids(run(&mut api, &format!("{} > closest spotify:track:a -i", p)).await),
+            ids(run(&api, &format!("{} > closest spotify:track:a -i", p)).await),
             "c a b"
         );
         let long = run(
-            &mut api,
+            &api,
             &format!("{} > closest spotify:track:a --skip-missing -l", p),
         )
         .await
@@ -1788,7 +1860,7 @@ mod tests {
         );
         assert_eq!(
             ids(run(
-                &mut api,
+                &api,
                 "search x --type track,album -n 1 > closest spotify:track:a -i"
             )
             .await),
@@ -1796,7 +1868,7 @@ mod tests {
         );
         assert_eq!(
             ids(run(
-                &mut api,
+                &api,
                 &format!(
                     "{} > closest spotify:track:a > filter --similarity 0.9.. -i",
                     p
@@ -1810,47 +1882,47 @@ mod tests {
             "now > closest spotify:track:a --focus 0.5",
             "now > closest spotify:track:c --skip-missing",
         ] {
-            assert!(run(&mut api, bad).await.is_err(), "{}", bad);
+            assert!(run(&api, bad).await.is_err(), "{}", bad);
         }
     }
 
     #[tokio::test]
     async fn similarity_command() {
-        let mut api = FakeApi::default();
+        let api = FakeApi::default();
         let (a, b, c) = ("spotify:track:a", "spotify:track:b", "spotify:track:c");
         let sim = |s: &str| format!("similarity {}", s);
         assert_eq!(
-            run(&mut api, &sim(&format!("{} {}", a, a))).await.unwrap(),
+            run(&api, &sim(&format!("{} {}", a, a))).await.unwrap(),
             "1.000"
         );
         assert_eq!(
-            run(&mut api, &sim(&format!("{} {} --missing", a, b)))
+            run(&api, &sim(&format!("{} {} --missing", a, b)))
                 .await
                 .unwrap(),
             "0.786 (0 of 2 tracks without audio features)"
         );
         assert_eq!(
-            run(&mut api, &format!("recent 2 > {} --missing", sim(c)))
+            run(&api, &format!("recent 2 > {} --missing", sim(c)))
                 .await
                 .unwrap(),
             "1.000 (1 of 3 tracks without audio features)"
         );
         let ab = 0.08 * 0.25 / 0.28 + 0.2 / 0.28;
         assert_eq!(
-            run(&mut api, &format!("recent 2 > {} {}", sim(a), b))
+            run(&api, &format!("recent 2 > {} {}", sim(a), b))
                 .await
                 .unwrap(),
             format!("{:.3}", (2.0 + 2.0 * ab) / 4.0)
         );
         assert_eq!(
-            run(&mut api, &format!("recent 2 > {} > list -i", sim(a)))
+            run(&api, &format!("recent 2 > {} > list -i", sim(a)))
                 .await
                 .unwrap(),
             "spotify:track:a\nspotify:track:b"
         );
         assert_eq!(
             run(
-                &mut api,
+                &api,
                 "search x --type track,album -n 1 > similarity spotify:track:s0"
             )
             .await
@@ -1863,13 +1935,13 @@ mod tests {
             format!("recent 2 > {} --skip-missing", sim(c)),
             format!("{} {} --focus x", sim(a), b),
         ] {
-            assert!(run(&mut api, &bad).await.is_err(), "{}", bad);
+            assert!(run(&api, &bad).await.is_err(), "{}", bad);
         }
     }
 
     #[tokio::test]
     async fn shuffle_command() {
-        let mut api = FakeApi::default();
+        let api = FakeApi::default();
         let sorted = |s: Result<String, String>| {
             let mut ids: Vec<String> = s.unwrap().lines().map(String::from).collect();
             ids.sort();
@@ -1884,127 +1956,116 @@ mod tests {
             "--by fresh",
         ] {
             assert_eq!(
-                sorted(run(&mut api, &format!("recent 4 > shuffle {} -i", method)).await),
+                sorted(run(&api, &format!("recent 4 > shuffle {} -i", method)).await),
                 "a a b c",
                 "{}",
                 method
             );
         }
         let stats = "play_stats spotify:track:a spotify:track:b spotify:track:c";
-        assert_eq!(api.calls, [stats, stats, stats, stats]);
+        assert_eq!(api.calls(), [stats, stats, stats, stats]);
 
-        api.calls.clear();
+        api.clear();
         assert_eq!(
-            sorted(run(&mut api, "shuffle spotify:playlist:p --by uniform -i").await),
+            sorted(run(&api, "shuffle spotify:playlist:p --by uniform -i").await),
             "a b c"
         );
-        assert_eq!(api.calls, ["expand spotify:playlist:p"]);
+        assert_eq!(api.calls(), ["expand spotify:playlist:p"]);
 
-        api.calls.clear();
-        let err = run(&mut api, "now > shuffle --by random")
-            .await
-            .unwrap_err();
+        api.clear();
+        let err = run(&api, "now > shuffle --by random").await.unwrap_err();
         assert!(err.contains("balanced"), "{}", err);
-        assert!(run(&mut api, "now > shuffle --by").await.is_err());
-        assert!(api.calls.is_empty());
+        assert!(run(&api, "now > shuffle --by").await.is_err());
+        assert!(api.calls().is_empty());
     }
 
     #[tokio::test]
     async fn head_tail() {
-        let mut api = FakeApi::default();
+        let api = FakeApi::default();
         let ids =
             |s: Result<String, String>| s.unwrap().replace("spotify:track:", "").replace('\n', " ");
         // recent 4 = a b c a
-        assert_eq!(ids(run(&mut api, "recent 4 > head -n 2 -i").await), "a b");
-        assert_eq!(ids(run(&mut api, "recent 4 > tail -n 3 -i").await), "b c a");
+        assert_eq!(ids(run(&api, "recent 4 > head -n 2 -i").await), "a b");
+        assert_eq!(ids(run(&api, "recent 4 > tail -n 3 -i").await), "b c a");
+        assert_eq!(ids(run(&api, "recent 4 > tail -n 9 -i").await), "a b c a");
+        assert_eq!(ids(run(&api, "recent 4 > head -n 0 -i").await), "");
+        assert_eq!(ids(run(&api, "recent 4 > head -i").await), "a b c a");
         assert_eq!(
-            ids(run(&mut api, "recent 4 > tail -n 9 -i").await),
-            "a b c a"
-        );
-        assert_eq!(ids(run(&mut api, "recent 4 > head -n 0 -i").await), "");
-        assert_eq!(ids(run(&mut api, "recent 4 > head -i").await), "a b c a");
-        assert_eq!(
-            ids(run(&mut api, "now > tail spotify:playlist:p -n 2 -i").await),
+            ids(run(&api, "now > tail spotify:playlist:p -n 2 -i").await),
             "c a"
         );
-        assert!(run(&mut api, "now > head -n x").await.is_err());
-        assert!(run(&mut api, "now > head -n -1").await.is_err());
+        assert!(run(&api, "now > head -n x").await.is_err());
+        assert!(run(&api, "now > head -n -1").await.is_err());
     }
 
     #[tokio::test]
     async fn errors_stop_the_line() {
-        let mut api = FakeApi {
+        let api = FakeApi {
             fail_recent: true,
             ..Default::default()
         };
         assert_eq!(
-            run(&mut api, "recent 2 > queue_add").await.unwrap_err(),
+            run(&api, "recent 2 > queue_add").await.unwrap_err(),
             "Error: recent failed"
         );
-        assert!(run(&mut api, "recent 2 | now > queue_add").await.is_err());
-        assert!(run(&mut api, "devices > queue_add").await.is_err());
-        assert!(run(&mut api, "now > play").await.is_err());
-        assert!(run(&mut api, "play > now").await.is_err());
-        assert!(run(&mut api, "recent 0").await.is_err());
-        assert!(api.calls.is_empty());
+        assert!(run(&api, "recent 2 | now > queue_add").await.is_err());
+        assert!(run(&api, "devices > queue_add").await.is_err());
+        assert!(run(&api, "now > play").await.is_err());
+        assert!(run(&api, "play > now").await.is_err());
+        assert!(run(&api, "recent 0").await.is_err());
+        assert!(api.calls().is_empty());
 
-        assert_eq!(run(&mut api, "next 2").await.unwrap(), "ran next");
-        assert_eq!(api.calls, ["next 2"]);
+        assert_eq!(run(&api, "next 2").await.unwrap(), "ran next");
+        assert_eq!(api.calls(), ["next 2"]);
     }
 
     #[tokio::test]
     async fn list_sort_unique_filter() {
-        let mut api = FakeApi::default();
+        let api = FakeApi::default();
         let ids =
             |s: Result<String, String>| s.unwrap().replace("spotify:track:", "").replace('\n', " ");
         let p = "spotify:playlist:p";
 
-        assert_eq!(ids(run(&mut api, &format!("list {} -i", p)).await), "b c a");
+        assert_eq!(ids(run(&api, &format!("list {} -i", p)).await), "b c a");
         assert_eq!(
-            run(&mut api, "list spotify:track:x").await.unwrap(),
+            run(&api, "list spotify:track:x").await.unwrap(),
             "\"X\" - Album by Artist"
         );
+        assert_eq!(ids(run(&api, "now > list spotify:track:x -i").await), "a x");
+        assert_eq!(ids(run(&api, "recent 4 > unique -i").await), "a b c");
         assert_eq!(
-            ids(run(&mut api, "now > list spotify:track:x -i").await),
-            "a x"
-        );
-        assert_eq!(ids(run(&mut api, "recent 4 > unique -i").await), "a b c");
-        assert_eq!(
-            ids(run(&mut api, "sort spotify:track:b spotify:track:a --desc -i").await),
+            ids(run(&api, "sort spotify:track:b spotify:track:a --desc -i").await),
             "b a"
         );
 
-        api.calls.clear();
+        api.clear();
         assert_eq!(
-            ids(run(&mut api, &format!("list {} > sort --by tempo -i", p)).await),
+            ids(run(&api, &format!("list {} > sort --by tempo -i", p)).await),
             "b a c"
         );
         assert_eq!(
-            api.calls,
+            api.calls(),
             [format!("expand {}", p), "audio_features 3".to_string()]
         );
         assert_eq!(
-            ids(run(&mut api, &format!("list {} > sort --by tempo --desc -i", p)).await),
+            ids(run(&api, &format!("list {} > sort --by tempo --desc -i", p)).await),
             "a b c"
         );
         assert_eq!(
-            ids(run(&mut api, &format!("list {} > filter --tempo 100.. -i", p)).await),
+            ids(run(&api, &format!("list {} > filter --tempo 100.. -i", p)).await),
             "a"
         );
         assert_eq!(
-            ids(run(&mut api, "recent 4 > filter --name a --explicit false -i").await),
+            ids(run(&api, "recent 4 > filter --name a --explicit false -i").await),
             ""
         );
-        assert_eq!(
-            ids(run(&mut api, "recent 4 > filter --name A -i").await),
-            "a a"
-        );
+        assert_eq!(ids(run(&api, "recent 4 > filter --name A -i").await), "a a");
 
         let err = |s: Result<String, String>| s.unwrap_err();
-        assert!(err(run(&mut api, "list spotify:artist:z").await).contains("can't use"));
-        assert!(err(run(&mut api, "now > sort --by bogus").await).contains("tempo"));
-        assert!(err(run(&mut api, "now > filter --tempo").await).contains("needs a value"));
-        assert!(err(run(&mut api, "now > filter").await).contains("needs a key"));
-        assert!(err(run(&mut api, "now > filter --tempo fast").await).contains("bad value"));
+        assert!(err(run(&api, "list spotify:artist:z").await).contains("can't use"));
+        assert!(err(run(&api, "now > sort --by bogus").await).contains("tempo"));
+        assert!(err(run(&api, "now > filter --tempo").await).contains("needs a value"));
+        assert!(err(run(&api, "now > filter").await).contains("needs a key"));
+        assert!(err(run(&api, "now > filter --tempo fast").await).contains("bad value"));
     }
 }

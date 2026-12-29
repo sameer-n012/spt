@@ -1,12 +1,10 @@
-use crate::client::cli::eval::{command_flags, eval, help};
-use crate::client::cli::parser::{parse, tokenize, verify_flags, ParseError};
+use crate::client::cli::eval::{eval, help, parse_line};
 use crate::client::core::playback_manager::PlaybackManager;
 use crate::client::local_api_proxy::ApiProxy;
 use log::debug;
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 
-use std::collections::HashSet;
 // use crate::core::playlist_manager::PlaylistManager;
 // use crate::core::queue_manager::QueueManager;
 // use crate::core::search_manager::SearchManager;
@@ -212,37 +210,28 @@ pub fn print_result(res: Result<String, String>) -> bool {
 }
 
 // parses and runs one line
-async fn run(api_proxy: &mut ApiProxy, input: String) -> Result<String, String> {
-    let flags = command_flags();
-    let command_list: HashSet<String> = flags.keys().cloned().collect();
-
+async fn run(api_proxy: &ApiProxy, input: String) -> Result<String, String> {
     debug!("Received command {}", input);
 
     if let Some(res) = help_line(&input) {
         return res;
     }
 
-    let parse_error = |e: ParseError| match e {
-        ParseError::UnknownCommand(_) => format!("Error: {}, type help for a list", e),
-        _ => format!("Error: {}", e),
-    };
-    let tokens = tokenize(&input).map_err(parse_error)?;
-    let expr = parse(&tokens, &command_list).map_err(parse_error)?;
-    verify_flags(&expr, &flags).map_err(parse_error)?;
+    let expr = parse_line(&input)?;
 
     debug!("Tokenized and parsed {:?}", expr);
 
-    let mut playback_manager = PlaybackManager::new(api_proxy);
-    return eval(&mut playback_manager, &expr).await;
+    let outcome = eval(&PlaybackManager::new(api_proxy), &expr).await?;
+    return Ok(outcome.text());
 }
 
 // runs one line and prints the result, false on error
-async fn run_and_print(api_proxy: &mut ApiProxy, input: String) -> bool {
+async fn run_and_print(api_proxy: &ApiProxy, input: String) -> bool {
     return print_result(run(api_proxy, input).await);
 }
 
 // spt> prompt until exit/quit/ctrl-d, ctrl-c clears the line. history is in memory only
-async fn console(api_proxy: &mut ApiProxy) -> Result<(), ReadlineError> {
+async fn console(api_proxy: &ApiProxy) -> Result<(), ReadlineError> {
     let mut editor = DefaultEditor::new()?;
     loop {
         let line = match editor.readline("spt> ") {
@@ -264,7 +253,7 @@ async fn console(api_proxy: &mut ApiProxy) -> Result<(), ReadlineError> {
 }
 
 // no args opens the console, otherwise the args are one line. returns the exit code
-pub async fn run_cli(api_proxy: &mut ApiProxy, args: Vec<String>) -> i32 {
+pub async fn run_cli(api_proxy: &ApiProxy, args: Vec<String>) -> i32 {
     if args.len() > 1 {
         return if run_and_print(api_proxy, args[1..].join(" ")).await {
             0

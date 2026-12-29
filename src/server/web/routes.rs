@@ -841,11 +841,12 @@ pub fn routes(
         .fold(initial_route, |acc, route| acc.or(route).unify().boxed());
 
     let json_fwd_put_routes = [
-        "api/spt-fwd/me/player/play",   // no db stuff
-        "api/spt-fwd/me/player/pause",  // no db stuff
-        "api/spt-fwd/me/player",        // no db stuff
-        "api/spt-fwd/me/player/seek",   // no db stuff
-        "api/spt-fwd/me/player/volume", // no db stuff
+        "api/spt-fwd/me/player/play",    // no db stuff
+        "api/spt-fwd/me/player/pause",   // no db stuff
+        "api/spt-fwd/me/player",         // no db stuff
+        "api/spt-fwd/me/player/seek",    // no db stuff
+        "api/spt-fwd/me/player/volume",  // no db stuff
+        "api/spt-fwd/me/player/shuffle", // no db stuff
     ];
     let api_routes = json_fwd_put_routes
         .iter()

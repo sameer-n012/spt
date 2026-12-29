@@ -139,11 +139,15 @@ pub async fn my_playlists(
         }
     }
 
-    let owner = match ours {
-        true => Some(own_spotify_id(proxy, db).await?),
-        false => None,
+    let user = match own_spotify_id(proxy, db).await {
+        Ok(id) => Some(id),
+        Err(e) if ours => return Err(e),
+        Err(e) => {
+            warn!("Can't determine which playlists are the user's own: {}.", e);
+            None
+        }
     };
-    let items = merge_playlists(remote, local, &deleted, owner.as_deref());
+    let items = merge_playlists(remote, local, &deleted, user.as_deref(), ours);
     return Ok((StatusCode::OK, json!({ "items": items })));
 }
 
@@ -160,18 +164,25 @@ async fn own_spotify_id(proxy: &ApiProxy, db: &DBManager) -> Result<String, ApiE
 }
 
 // remote playlists that are not in deleted, then the local ones
-// with owner, only the playlists whose owner has that spotify id
+// with user (a spotify id), marks each playlist as ours or not
 pub fn merge_playlists(
     remote: Vec<Value>,
     local: Vec<Value>,
     deleted: &HashSet<String>,
-    owner: Option<&str>,
+    user: Option<&str>,
+    only_ours: bool,
 ) -> Vec<Value> {
     return remote
         .into_iter()
         .filter(|p| p["uri"].as_str().is_some_and(|uri| !deleted.contains(uri)))
         .chain(local)
-        .filter(|p| owner.is_none_or(|owner| p["owner"]["id"] == owner))
+        .map(|mut p| {
+            if let Some(user) = user {
+                p["ours"] = json!(p["owner"]["id"] == user);
+            }
+            return p;
+        })
+        .filter(|p| !only_ours || p["ours"] == true)
         .collect();
 }
 
@@ -659,17 +670,20 @@ mod tests {
                 .map(|p| p["uri"].as_str().unwrap_or_default().to_string())
                 .collect();
         };
+        let merge = |user: Option<&str>, only_ours: bool| {
+            merge_playlists(remote.clone(), local.clone(), &deleted, user, only_ours)
+        };
+        let all = ["spotify:playlist:a", "spotify:playlist:b", "spt:playlist:1"];
+        assert_eq!(uris(merge(None, false)), all);
+        assert!(merge(None, false)[0].get("ours").is_none());
+        assert_eq!(uris(merge(Some("me"), false)), all);
+        let ours: Vec<Value> = merge(Some("me"), false)
+            .iter()
+            .map(|p| p["ours"].clone())
+            .collect();
+        assert_eq!(ours, [true, false, true]);
         assert_eq!(
-            uris(merge_playlists(
-                remote.clone(),
-                local.clone(),
-                &deleted,
-                None
-            )),
-            ["spotify:playlist:a", "spotify:playlist:b", "spt:playlist:1"]
-        );
-        assert_eq!(
-            uris(merge_playlists(remote, local, &deleted, Some("me"))),
+            uris(merge(Some("me"), true)),
             ["spotify:playlist:a", "spt:playlist:1"]
         );
     }

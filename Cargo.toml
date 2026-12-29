@@ -1,6 +1,16 @@
+[workspace]
+members = ["gui/src-tauri"]
+# plain cargo commands leave the gui out: it needs the built frontend, see scripts/check.sh
+default-members = ["."]
+resolver = "2"
+
+# of spt, spt-server and the desktop app. a new version here makes a release
+[workspace.package]
+version = "0.2.0"
+
 [package]
 name = "spt"
-version = "0.2.0"
+version.workspace = true
 edition = "2021"
 license = "MIT"
 
@@ -13,10 +23,6 @@ path = "src/main/server.rs"
 name = "spt"
 path = "src/main/client.rs"
 doc = false
-
-[features]
-# graphical client, not built yet: the release workflow already builds variants with it
-gui = []
 
 [dependencies]
 reqwest = { version = "0.11", features = ["json"] }

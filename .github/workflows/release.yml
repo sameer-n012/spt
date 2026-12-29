@@ -17,7 +17,7 @@ permissions:
 
 env:
   # same toolchain as local development, so new clippy lints can't break a release
-  RUST_TOOLCHAIN: "1.88.0"
+  RUST_TOOLCHAIN: "1.101.0"
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -55,9 +55,17 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+      - name: Install the libraries that Tauri needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev
       - uses: Swatinem/rust-cache@v2
       - run: bash scripts/check.sh
-      - run: cargo clippy --all-targets --features gui -- -D warnings
 
   build:
     needs: [version, test]
@@ -70,10 +78,10 @@ jobs:
           - { os: macos-14, target: x86_64-apple-darwin }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
         variant:
-          - { name: client-cli, bins: "--bin spt", features: "" }
-          - { name: client-cli-gui, bins: "--bin spt", features: "--features gui" }
-          - { name: full-cli, bins: "--bin spt --bin spt-server", features: "" }
-          - { name: full-cli-gui, bins: "--bin spt --bin spt-server", features: "--features gui" }
+          - { name: client-cli, bins: "spt", gui: false }
+          - { name: client-cli-gui, bins: "spt", gui: true }
+          - { name: full-cli, bins: "spt spt-server", gui: false }
+          - { name: full-cli-gui, bins: "spt spt-server", gui: true }
     runs-on: ${{ matrix.platform.os }}
     env:
       ARCHIVE: spt-v${{ needs.version.outputs.version }}-${{ matrix.variant.name }}-${{ matrix.platform.target }}
@@ -87,18 +95,40 @@ jobs:
         with:
           key: ${{ matrix.platform.target }}-${{ matrix.variant.name }}
       - name: Build
-        run: >
-          cargo build --release --locked
-          --target ${{ matrix.platform.target }}
-          ${{ matrix.variant.bins }} ${{ matrix.variant.features }}
+        run: |
+          for bin in ${{ matrix.variant.bins }}; do
+            cargo build --release --locked --target ${{ matrix.platform.target }} --bin "$bin"
+          done
+      - if: matrix.variant.gui
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+      - if: matrix.variant.gui && runner.os == 'Linux'
+        name: Install the libraries that Tauri needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev
+      # macOS gets spt.app, Linux only the program: it uses the system's WebKitGTK
+      - if: matrix.variant.gui
+        name: Build the desktop app
+        run: |
+          npm --prefix gui ci
+          npm --prefix gui run tauri -- build --target ${{ matrix.platform.target }} \
+            ${{ runner.os == 'macOS' && '--bundles app' || '--no-bundle' }} -- --locked
       - name: Package
         run: |
           mkdir "$ARCHIVE"
+          built="target/${{ matrix.platform.target }}/release"
           for bin in ${{ matrix.variant.bins }}; do
-            if [ "$bin" != "--bin" ]; then
-              cp "target/${{ matrix.platform.target }}/release/$bin" "$ARCHIVE/"
-            fi
+            cp "$built/$bin" "$ARCHIVE/"
           done
+          if ${{ matrix.variant.gui && runner.os == 'macOS' }}; then
+            cp -R "$built/bundle/macos/spt.app" "$ARCHIVE/"
+          elif ${{ matrix.variant.gui }}; then
+            cp "$built/spt-gui" "$ARCHIVE/"
+          fi
           cp .env.example README.md "$ARCHIVE/"
           tar czf "$ARCHIVE.tar.gz" "$ARCHIVE"
       - uses: actions/upload-artifact@v4

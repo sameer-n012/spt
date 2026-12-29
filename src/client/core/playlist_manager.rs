@@ -37,11 +37,11 @@ pub enum SyncOp {
 
 #[derive(Debug)]
 pub struct PlaylistManager<'a> {
-    api_manager: &'a mut ApiProxy,
+    api_manager: &'a ApiProxy,
 }
 
 impl<'a> PlaylistManager<'a> {
-    pub fn new(api_manager: &'a mut ApiProxy) -> Self {
+    pub fn new(api_manager: &'a ApiProxy) -> Self {
         return PlaylistManager { api_manager };
     }
 
@@ -75,6 +75,20 @@ impl<'a> PlaylistManager<'a> {
 
     // playlists none means every playlist with pending changes
     pub async fn sync(&self, op: &SyncOp, playlists: Option<&[String]>) -> Result<String, String> {
+        let json = self.sync_json(op, playlists).await?;
+        return match op {
+            SyncOp::Push { .. } => push_message(&json),
+            SyncOp::Pending => Ok(pending_message(&json)),
+            SyncOp::Discard => Ok(discard_message(&json)),
+        };
+    }
+
+    // the server's answer
+    pub async fn sync_json(
+        &self,
+        op: &SyncOp,
+        playlists: Option<&[String]>,
+    ) -> Result<Value, String> {
         let (path, ours) = match op {
             SyncOp::Push { ours } => ("push", *ours),
             SyncOp::Pending => ("pending", false),
@@ -90,11 +104,7 @@ impl<'a> PlaylistManager<'a> {
             .post(&endpoint, Some(body), None)
             .await
             .map_err(|e| format!("Error: {} failed: {}", path, e))?;
-        return match op {
-            SyncOp::Push { .. } => push_message(&json),
-            SyncOp::Pending => Ok(pending_message(&json)),
-            SyncOp::Discard => Ok(discard_message(&json)),
-        };
+        return Ok(json);
     }
 
     // with local true, server changes only its DB copy and logs the change for push

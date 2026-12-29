@@ -11,12 +11,14 @@ sort, filter, shuffle, compare and edit playlists, combined in pipelines such as
 list spotify:playlist:A > closest spotify:playlist:B > head -n 5 > queue_add
 ```
 
-It has two programs:
+It has these programs:
 
 - **`spt-server`**: a local HTTP server. It owns the Spotify sign-in, sends all Spotify Web API
   requests, keeps a SQLite cache (tracks, albums, playlists, audio features) and records your
   plays, skips and replays. It runs until you stop it (Ctrl-C).
 - **`spt`**: the command line client. It talks only to the local server.
+- **The desktop app** (optional): shows a pipeline as threads that run from a playlist through
+  each step to the result, with a player next to it. It also talks only to the local server.
 
 ## Requirements
 
@@ -27,7 +29,9 @@ It has two programs:
   2. Add the redirect URI `http://127.0.0.1:8080/auth/cb` (it must equal
      `SPT_SERVER_CALLBACK_URL`).
   3. Copy the app's **Client ID**. No client secret is needed: sign-in uses PKCE.
-- To build from source: Rust 1.88 or newer (`rustup`, <https://rustup.rs>).
+- To build from source: Rust 1.92 or newer (`rustup`, <https://rustup.rs>), and for the desktop
+  app Node 20.19, 22.12 or newer.
+- The desktop app on Linux needs WebKitGTK 4.1 (Debian/Ubuntu: `libwebkit2gtk-4.1-0`).
 
 ## Install
 
@@ -39,13 +43,13 @@ Each [GitHub release](../../releases) has one archive per variant and platform:
 |---|---|
 | `full-cli` | `spt` + `spt-server` |
 | `client-cli` | `spt` only (for a machine that uses a server elsewhere) |
-| `full-cli-gui`, `client-cli-gui` | the same with the GUI (not built yet; for now these equal the cli archives) |
+| `full-cli-gui`, `client-cli-gui` | the same and the desktop app: `spt.app` on macOS, `spt-gui` on Linux |
 
 Platforms: `aarch64-apple-darwin` (Apple Silicon Mac), `x86_64-apple-darwin` (Intel Mac),
 `x86_64-unknown-linux-gnu` (Linux). Unpack it, then set up `.env` (see Configure).
 
 The binaries are not signed. On macOS, allow them once with
-`xattr -d com.apple.quarantine spt spt-server`.
+`xattr -dr com.apple.quarantine .` in the unpacked directory.
 
 ### From source
 
@@ -55,12 +59,23 @@ cd spt
 cargo build --release          # target/release/spt and target/release/spt-server
 ```
 
+For the desktop app also:
+
+```
+npm --prefix gui ci
+npm --prefix gui run tauri build -- --bundles app   # macOS: target/release/bundle/macos/spt.app
+npm --prefix gui run tauri build -- --no-bundle     # Linux: target/release/spt-gui
+```
+
 ### On your PATH
 
 Put both binaries in a directory on your `PATH` (for example `~/.local/bin`), or run
 `cargo install --path .` (it installs both to `~/.cargo/bin`). Then `spt` and `spt-server`
 work from any directory. Both read `.env` and write `logs/` relative to the directory you
 start them in, so start them from the directory that has your `.env`.
+
+Put the desktop app (`spt.app` or `spt-gui`) next to `spt`, so that `spt --gui` finds it. On macOS
+`/Applications` works too.
 
 ## Configure
 
@@ -115,6 +130,45 @@ below use the console (`spt>`). In one-shot mode, the shell sees the line first:
 The server polls what is playing (every 10 s while something plays, every 60 s otherwise) to
 count plays, skips and replays, also when you listen in other Spotify apps. `shuffle` uses
 this history.
+
+## Desktop app
+
+Start `spt-server`, then start the app with `spt --gui` (or `-g`), or open `spt.app`.
+
+- **First start:** the app looks for the server at `http://127.0.0.1:8080`. If yours is elsewhere,
+  type its address. The app does not read `.env`; it keeps its own settings.
+- **Pick a playlist** or search, then add steps such as filter, sort or similar to a playlist. The
+  command at the top always shows the same pipeline, in the syntax below, and you can edit it.
+- **Threads:** each track is a line, colored from calm to energetic, that stops at the step that
+  drops it. Long lists are drawn as bands that fan out to the songs in view. The Tracks button
+  switches to a plain table, and Threads goes back.
+- **Play, Add to queue** and **Save as playlist** use the tracks that are shown. Double-click a
+  track to play from there.
+- **Add the playing song to a playlist** with the + button in the player.
+- **Info:** the small i button next to a track or playlist shows everything known about it. From
+  there you can go on to its artists and album.
+- **Settings** has the themes, a button that reloads the playlists, and the playlist changes that
+  are not on Spotify yet, to send or discard. The number on the button says how many playlists
+  have such changes.
+
+**Themes:** Settings has three light and three dark themes. "Make a copy" lets you change the colors of one. Your
+themes are JSON files that you can share, in the folder `themes` in
+`~/Library/Application Support/io.github.sameer-n012.spt` (macOS) or
+`~/.config/io.github.sameer-n012.spt` (Linux):
+
+```json
+{
+  "name": "My theme",
+  "library": "#c9e4f0",
+  "background": "#ffffff",
+  "player": "#0e3a5c",
+  "text": "#0b2540",
+  "calmest": "#0a9c8f",
+  "calm": "#1769d8",
+  "lively": "#5a3fd0",
+  "energetic": "#c02fa8"
+}
+```
 
 ## Syntax
 
@@ -281,10 +335,18 @@ or name unless quoted: `search "rock and roll"`. In the console no shell is invo
 cargo build
 cargo run --bin spt-server        # in one terminal
 cargo run --bin spt -- now        # in another
-bash scripts/check.sh             # fmt --check, clippy -D warnings, tests
+bash scripts/check.sh             # all format, lint, type and test checks (needs npm)
 ```
 
-Releases: bump `version` in `Cargo.toml` and push to `main`. The `release` workflow runs the
+The desktop app is in `gui/`. This starts it with live reload (it needs a running `spt-server`):
+
+```
+cd gui
+npm install
+npm run tauri dev
+```
+
+Releases: bump `version` under `[workspace.package]` in `Cargo.toml` and push to `main`. The `release` workflow runs the
 checks, builds every variant and platform, and publishes the release `v<version>`.
 
 ## Notes

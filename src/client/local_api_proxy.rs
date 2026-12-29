@@ -18,28 +18,27 @@ pub struct ApiProxy {
 }
 
 impl ApiProxy {
-    // TODO change later so we don't need #[allow]
-    #[allow(clippy::new_without_default)] // reads required env vars, not a sensible Default
-    pub fn new() -> Self {
-        let base_url = env::var("SPT_SERVER_BASE_URL").expect("SPT_SERVER_BASE_URL must be set");
-        let max_server_retries = env::var("SPT_MAX_SERVER_RETRIES")
-            .expect("SPT_MAX_SERVER_RETRIES must be set")
-            .parse::<u8>()
-            .unwrap();
-
-        let api_manager = ApiProxy {
+    pub fn new(base_url: String, max_server_retries: u8) -> Self {
+        return ApiProxy {
             client: Client::new(),
             client_id: AtomicU64::new(0),
             base_url,
             max_server_retries,
         };
-
-        return api_manager;
     }
 
-    pub async fn setup(&mut self) -> Result<(), ApiError> {
-        // This method is  used to perform any setup required for the API manager
+    // for the cli
+    pub fn from_env() -> Self {
+        let base_url = env::var("SPT_SERVER_BASE_URL").expect("SPT_SERVER_BASE_URL must be set");
+        let max_server_retries = env::var("SPT_MAX_SERVER_RETRIES")
+            .expect("SPT_MAX_SERVER_RETRIES must be set")
+            .parse::<u8>()
+            .unwrap();
+        return ApiProxy::new(base_url, max_server_retries);
+    }
 
+    pub async fn setup(&self) -> Result<(), ApiError> {
+        // This method is  used to perform any setup required for the API manager
         debug!("Setting up client API proxy.");
 
         self.check_server(0).await?;
@@ -77,8 +76,7 @@ impl ApiProxy {
         debug!("Client requesting client_id from server.");
 
         let response = client.get(&url).send().await;
-        if response.is_ok() {
-            let response = response.unwrap();
+        if let Ok(response) = response {
             let status = response.status();
 
             // match status code
@@ -222,4 +220,50 @@ impl ApiProxy {
     // pub async fn get_devices(&self) -> Result<(StatusCode, serde_json::Value), Error> {
     //     self.get("me/player/devices", None).await
     // }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::cli::eval::PlayerApi;
+    use crate::client::core::playback_manager::PlaybackManager;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Barrier;
+    use tokio::time::timeout;
+    use warp::Filter;
+
+    // no env vars are needed
+    // two requests on one proxy run at the same time, the fake server only
+    // answers when both have arrived
+    #[tokio::test]
+    async fn concurrent_requests() {
+        let both = Arc::new(Barrier::new(2));
+        let ping = warp::path("ping").map(|| "pong");
+        let init = warp::path("init").map(|| warp::reply::json(&json!({"client_id": 7})));
+        let api = warp::path("api").and_then(move || {
+            let both = Arc::clone(&both);
+            async move {
+                both.wait().await;
+                Ok::<_, warp::Rejection>(warp::reply::json(&json!({"queue": [], "devices": []})))
+            }
+        });
+        let (addr, server) = warp::serve(ping.or(init).or(api)).bind_ephemeral(([127, 0, 0, 1], 0));
+        tokio::spawn(server);
+
+        let proxy = Arc::new(ApiProxy::new(format!("http://{}", addr), 0));
+        proxy.setup().await.unwrap();
+
+        // spawn needs Send futures, as in the gui
+        let other = Arc::clone(&proxy);
+        let queue = tokio::spawn(async move { PlaybackManager::new(&other).queue().await });
+        let devices = timeout(
+            Duration::from_secs(5),
+            PlaybackManager::new(&proxy).devices(),
+        )
+        .await
+        .expect("requests ran one after the other");
+        assert!(devices.unwrap().is_empty());
+        assert!(queue.await.unwrap().unwrap().is_empty());
+    }
 }

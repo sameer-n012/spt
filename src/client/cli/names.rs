@@ -1,4 +1,3 @@
-// item args given by name instead of uri (SPT-34)
 use crate::client::cli::eval::PlayerApi;
 use crate::client::cli::parser::Arg;
 use crate::client::core::items::Item;
@@ -74,7 +73,7 @@ impl Names {
     // recently played, then spotify search (first exact match)
     pub async fn resolve<A: PlayerApi>(
         &mut self,
-        api: &mut A,
+        api: &A,
         text: &str,
         scope: Scope,
     ) -> Result<String, String> {

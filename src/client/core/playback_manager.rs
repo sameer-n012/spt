@@ -4,32 +4,93 @@ use crate::client::core::playlist_manager::{PlaylistChange, PlaylistManager, Syn
 use crate::client::core::search_manager::SearchManager;
 use crate::client::local_api_proxy::ApiProxy;
 use crate::util::errors::ApiError;
+use crate::util::uri_helper::is_local_playlist;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-// player commands
-// spotify's 404/403 usually mean no active device / command not allowed now
+pub const NO_DEVICE: &str = "No active device. Pick one with `devices` and `device <name>` \
+    (right after `device`, wait a moment and retry).";
+pub const REFUSED: &str = "Spotify refused the command (e.g. already playing/paused).";
+
 fn player_error(err: &ApiError) -> String {
     match err {
-        ApiError::ResponseError404 => {
-            "No active device. Pick one with `devices` and `device <name>` \
-            (right after `device`, wait a moment and retry)."
-                .to_string()
-        }
-        ApiError::ResponseError403 => {
-            "Spotify refused the command (e.g. already playing/paused).".to_string()
-        }
+        ApiError::ResponseError404 => NO_DEVICE.to_string(),
+        ApiError::ResponseError403 => REFUSED.to_string(),
         _ => format!("Error: {}", err),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayRequest {
+    // these tracks/episodes in this order, starting at uris[first]
+    Items { uris: Vec<String>, first: usize },
+    // a playlist, album, artist or show, starting at one of its items (None = the start).
+    // local playlists are not known to spotify - play their items
+    Context { uri: String, item: Option<String> },
+}
+
+impl PlayRequest {
+    fn body(&self) -> Result<Value, String> {
+        return match self {
+            PlayRequest::Items { uris, first } if *first < uris.len() => {
+                Ok(json!({"uris": uris, "offset": {"position": first}}))
+            }
+            PlayRequest::Items { .. } => Err("Error: nothing to play".to_string()),
+            PlayRequest::Context { uri, .. } if is_local_playlist(uri) => Err(format!(
+                "Error: Spotify can't play {}, it is not pushed yet",
+                uri
+            )),
+            PlayRequest::Context { uri, item: None } => Ok(json!({"context_uri": uri})),
+            PlayRequest::Context {
+                uri,
+                item: Some(item),
+            } => Ok(json!({"context_uri": uri, "offset": {"uri": item}})),
+        };
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveDevice {
+    pub id: Option<String>, // restricted devices have none
+    pub name: String,
+    pub volume: Option<u8>, // None = can't be set from here
+}
+
+#[derive(Debug, Clone)]
+pub struct PlayerStatus {
+    pub item: Option<Item>, // None for ads
+    pub is_playing: bool,
+    pub shuffle: bool, // spotify's own, it changes the order of what plays
+    pub progress_ms: u64,
+    pub device: Option<ActiveDevice>,
+}
+
+impl PlayerStatus {
+    fn from_json(json: &Value) -> Self {
+        let device = &json["device"];
+        return PlayerStatus {
+            item: Item::from_json(&json["item"]),
+            is_playing: json["is_playing"].as_bool().unwrap_or(false),
+            shuffle: json["shuffle_state"].as_bool().unwrap_or(false),
+            progress_ms: json["progress_ms"].as_u64().unwrap_or(0),
+            device: device["name"].as_str().map(|name| ActiveDevice {
+                id: device["id"].as_str().map(String::from),
+                name: name.to_string(),
+                volume: device["volume_percent"]
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok()),
+            }),
+        };
     }
 }
 
 #[derive(Debug)]
 pub struct PlaybackManager<'a> {
-    api_manager: &'a mut ApiProxy,
+    api_manager: &'a ApiProxy,
 }
 
 impl<'a> PlaybackManager<'a> {
-    pub fn new(api_manager: &'a mut ApiProxy) -> Self {
+    pub fn new(api_manager: &'a ApiProxy) -> Self {
         return PlaybackManager { api_manager };
     }
 
@@ -39,8 +100,7 @@ impl<'a> PlaybackManager<'a> {
             .put("api/spt-fwd/me/player/play", None, None)
             .await;
 
-        if res.is_ok() {
-            let (status, _) = res.unwrap();
+        if let Ok((status, _)) = &res {
             if status.as_u16() == 200 || status.as_u16() == 204 {
                 return Ok("Now Playing.".to_string());
             } else if status.as_u16() == 401 || status.as_u16() == 403 {
@@ -63,8 +123,7 @@ impl<'a> PlaybackManager<'a> {
             .put("api/spt-fwd/me/player/pause", None, None)
             .await;
 
-        if res.is_ok() {
-            let (status, _) = res.unwrap();
+        if let Ok((status, _)) = &res {
             if status.as_u16() == 200 || status.as_u16() == 204 {
                 return Ok("Now Paused.".to_string());
             } else if status.as_u16() == 401 || status.as_u16() == 403 {
@@ -198,8 +257,7 @@ impl<'a> PlaybackManager<'a> {
             .put("api/spt-fwd/me/player/volume", None, Some(params))
             .await;
 
-        if res.is_ok() {
-            let (status, _) = res.unwrap();
+        if let Ok((status, _)) = &res {
             if status.as_u16() == 200 || status.as_u16() == 204 {
                 return Ok(format!("Volume set to {}%.", level));
             } else if status.as_u16() == 401 || status.as_u16() == 403 {
@@ -219,8 +277,7 @@ impl<'a> PlaybackManager<'a> {
     pub async fn get_volume(&self) -> Result<String, String> {
         let res = self.api_manager.get("api/spt-fwd/me/player", None).await;
 
-        if res.is_ok() {
-            let (status, json) = res.unwrap();
+        if let Ok((status, json)) = &res {
             if status.as_u16() == 200 {
                 return Ok(format!(
                     "Volume: {}% ({})",
@@ -234,11 +291,52 @@ impl<'a> PlaybackManager<'a> {
             } else if status.as_u16() == 429 {
                 return Err("Rate limit exceeded".to_string());
             }
-        } else if res.is_err() {
-            return Err(format!("Error: {}", res.unwrap_err()));
+        } else if let Err(err) = &res {
+            return Err(format!("Error: {}", err));
         }
 
         return Err("Unknown error.".to_string());
+    }
+
+    pub async fn start(&self, request: &PlayRequest) -> Result<(), String> {
+        let body = request.body()?;
+        self.api_manager
+            .put("api/spt-fwd/me/player/play", Some(body), None)
+            .await
+            .map_err(|e| player_error(&e))?;
+        return Ok(());
+    }
+
+    pub async fn seek(&self, position_ms: u64) -> Result<(), String> {
+        let params = HashMap::from([("position_ms".to_string(), position_ms.to_string())]);
+        self.api_manager
+            .put("api/spt-fwd/me/player/seek", None, Some(params))
+            .await
+            .map_err(|e| player_error(&e))?;
+        return Ok(());
+    }
+
+    pub async fn set_shuffle(&self, on: bool) -> Result<(), String> {
+        let params = HashMap::from([("state".to_string(), on.to_string())]);
+        self.api_manager
+            .put("api/spt-fwd/me/player/shuffle", None, Some(params))
+            .await
+            .map_err(|e| player_error(&e))?;
+        return Ok(());
+    }
+
+    // None = no active device
+    pub async fn status(&self) -> Result<Option<PlayerStatus>, String> {
+        let params = HashMap::from([("additional_types".to_string(), "track,episode".to_string())]);
+        let (status, json) = self
+            .api_manager
+            .get("api/spt-fwd/me/player", Some(params))
+            .await
+            .map_err(|e| player_error(&e))?;
+        if status.as_u16() == 204 {
+            return Ok(None);
+        }
+        return Ok(Some(PlayerStatus::from_json(&json)));
     }
 
     async fn get_json(
@@ -256,7 +354,7 @@ impl<'a> PlaybackManager<'a> {
 }
 
 impl PlayerApi for PlaybackManager<'_> {
-    async fn now(&mut self) -> Result<Vec<Item>, String> {
+    async fn now(&self) -> Result<Vec<Item>, String> {
         let params = HashMap::from([("additional_types".to_string(), "track,episode".to_string())]);
         let json = self
             .get_json("api/spt-fwd/me/player/currently-playing", Some(params))
@@ -264,7 +362,7 @@ impl PlayerApi for PlaybackManager<'_> {
         return Ok(Item::from_json(&json["item"]).into_iter().collect());
     }
 
-    async fn recent(&mut self, n: u8) -> Result<Vec<Item>, String> {
+    async fn recent(&self, n: u8) -> Result<Vec<Item>, String> {
         let params = HashMap::from([("limit".to_string(), n.to_string())]);
         let json = self
             .get_json("api/spt-fwd/me/player/recently-played", Some(params))
@@ -277,12 +375,12 @@ impl PlayerApi for PlaybackManager<'_> {
             .collect());
     }
 
-    async fn queue(&mut self) -> Result<Vec<Item>, String> {
+    async fn queue(&self) -> Result<Vec<Item>, String> {
         let json = self.get_json("api/spt-fwd/me/player/queue", None).await?;
         return Ok(Item::from_array(&json["queue"]));
     }
 
-    async fn devices(&mut self) -> Result<Vec<Item>, String> {
+    async fn devices(&self) -> Result<Vec<Item>, String> {
         let json = self.get_json("api/spt-fwd/me/player/devices", None).await?;
         return Ok(json["devices"]
             .as_array()
@@ -296,7 +394,7 @@ impl PlayerApi for PlaybackManager<'_> {
             .collect());
     }
 
-    async fn queue_add(&mut self, uris: &[String]) -> Result<String, String> {
+    async fn queue_add(&self, uris: &[String]) -> Result<String, String> {
         for (i, uri) in uris.iter().enumerate() {
             let params = HashMap::from([("uri".to_string(), uri.clone())]);
             if let Err(e) = self
@@ -319,7 +417,7 @@ impl PlayerApi for PlaybackManager<'_> {
         ));
     }
 
-    async fn transfer(&mut self, device_id: &str, name: &str) -> Result<String, String> {
+    async fn transfer(&self, device_id: &str, name: &str) -> Result<String, String> {
         self.api_manager
             .put(
                 "api/spt-fwd/me/player",
@@ -331,7 +429,7 @@ impl PlayerApi for PlaybackManager<'_> {
         return Ok(format!("Changing playback device to {}", name));
     }
 
-    async fn action(&mut self, name: &str, args: &[String]) -> Result<String, String> {
+    async fn action(&self, name: &str, args: &[String]) -> Result<String, String> {
         let count = |default: u8| {
             args.first()
                 .and_then(|s| s.parse::<u8>().ok())
@@ -357,41 +455,41 @@ impl PlayerApi for PlaybackManager<'_> {
         }
     }
 
-    async fn lookup(&mut self, uri: &str) -> Result<Item, String> {
+    async fn lookup(&self, uri: &str) -> Result<Item, String> {
         return SearchManager::new(self.api_manager).lookup(uri).await;
     }
 
-    async fn search(&mut self, query: &str, types: &[String], n: u8) -> Result<Vec<Item>, String> {
+    async fn search(&self, query: &str, types: &[String], n: u8) -> Result<Vec<Item>, String> {
         return SearchManager::new(self.api_manager)
             .search(query, types, n)
             .await;
     }
 
-    async fn expand(&mut self, uri: &str) -> Result<Vec<Item>, String> {
+    async fn expand(&self, uri: &str) -> Result<Vec<Item>, String> {
         return PlaylistManager::new(self.api_manager).items(uri).await;
     }
 
-    async fn playlists(&mut self, ours: bool) -> Result<Vec<Item>, String> {
+    async fn playlists(&self, ours: bool) -> Result<Vec<Item>, String> {
         return PlaylistManager::new(self.api_manager).playlists(ours).await;
     }
 
-    async fn sync(&mut self, op: &SyncOp, playlists: Option<&[String]>) -> Result<String, String> {
+    async fn sync(&self, op: &SyncOp, playlists: Option<&[String]>) -> Result<String, String> {
         return PlaylistManager::new(self.api_manager)
             .sync(op, playlists)
             .await;
     }
 
-    async fn playlist(&mut self, change: &PlaylistChange, local: bool) -> Result<String, String> {
+    async fn playlist(&self, change: &PlaylistChange, local: bool) -> Result<String, String> {
         return PlaylistManager::new(self.api_manager)
             .change(change, local)
             .await;
     }
 
-    async fn play_stats(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String> {
+    async fn play_stats(&self, uris: &[String]) -> Result<HashMap<String, Value>, String> {
         return SearchManager::new(self.api_manager).play_stats(uris).await;
     }
 
-    async fn audio_features(&mut self, uris: &[String]) -> Result<HashMap<String, Value>, String> {
+    async fn audio_features(&self, uris: &[String]) -> Result<HashMap<String, Value>, String> {
         return SearchManager::new(self.api_manager)
             .audio_features(uris)
             .await;
@@ -401,6 +499,57 @@ impl PlayerApi for PlaybackManager<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn play_request_bodies() {
+        let a = "spotify:track:a".to_string();
+        let items = |first| PlayRequest::Items {
+            uris: vec![a.clone(), a.clone()],
+            first,
+        };
+        assert_eq!(
+            items(1).body().unwrap(),
+            json!({"uris": [a, a], "offset": {"position": 1}})
+        );
+        assert!(items(2).body().is_err());
+
+        let context = |uri: &str, item: Option<&String>| PlayRequest::Context {
+            uri: uri.to_string(),
+            item: item.cloned(),
+        };
+        assert_eq!(
+            context("spotify:album:x", None).body().unwrap(),
+            json!({"context_uri": "spotify:album:x"})
+        );
+        assert_eq!(
+            context("spotify:playlist:p", Some(&a)).body().unwrap(),
+            json!({"context_uri": "spotify:playlist:p", "offset": {"uri": a}})
+        );
+        assert!(context("spt:playlist:1", None).body().is_err());
+    }
+
+    #[test]
+    fn player_status_from_json() {
+        let status = PlayerStatus::from_json(&json!({
+            "is_playing": true, "progress_ms": 1500, "shuffle_state": true,
+            "item": {"uri": "spotify:track:a", "name": "A"},
+            "device": {"id": "d", "name": "Phone", "volume_percent": 40}
+        }));
+        assert_eq!(status.item.unwrap().id, "spotify:track:a");
+        assert!(status.is_playing && status.shuffle);
+        assert_eq!(status.progress_ms, 1500);
+        let device = status.device.unwrap();
+        assert_eq!((device.id.as_deref(), device.volume), (Some("d"), Some(40)));
+
+        let status = PlayerStatus::from_json(&json!({
+            "is_playing": true, "progress_ms": null, "item": null,
+            "device": {"id": null, "name": "TV", "volume_percent": null}
+        }));
+        assert!(status.item.is_none());
+        assert_eq!(status.progress_ms, 0);
+        let device = status.device.unwrap();
+        assert_eq!((device.id, device.volume), (None, None));
+    }
 
     #[test]
     fn player_error_messages() {

@@ -1,0 +1,101 @@
+/* Fjord, until the chosen theme is loaded. All of these are set by paint() in themes.svelte.ts. */
+:root {
+  --library: #c9e4f0;
+  --background: #ffffff;
+  --player: #0e3a5c;
+  --text: #0b2540;
+  --calmest: #0a9c8f;
+  --calm: #1769d8;
+  --lively: #5a3fd0;
+  --energetic: #c02fa8;
+  --on-player: #ffffff;
+  --player-scheme: dark;
+  --neutral: #a9b2bc;
+  --soft: #e7f3f8;
+  --picked: #eff7fb;
+  --mono: "Red Hat Mono", ui-monospace, monospace;
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--text);
+  font:
+    16px/1.35 "Familjen Grotesk",
+    system-ui,
+    sans-serif;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  min-height: 44px;
+  padding: 0 16px;
+  border: 2px solid var(--text);
+  border-radius: 6px;
+  background: transparent;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button.primary {
+  border-color: var(--player);
+  background: var(--player);
+  color: var(--on-player);
+}
+
+select {
+  min-width: 0;
+  height: 44px;
+  padding: 0 8px;
+  border: 2px solid var(--text);
+  border-radius: 6px;
+  background: var(--background);
+}
+
+input[type="range"] {
+  display: block;
+  width: 100%;
+  height: 26px;
+  margin: 0;
+  accent-color: var(--text);
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: 2px;
+}
+
+/* how many playlists have changes that are not on Spotify */
+.badge {
+  flex: none;
+  min-width: 24px;
+  padding: 0 7px;
+  border-radius: 12px;
+  background: var(--player);
+  color: var(--on-player);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}

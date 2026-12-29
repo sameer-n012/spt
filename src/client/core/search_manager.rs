@@ -12,11 +12,11 @@ pub const SEARCH_TYPES: &[&str] = &["track", "album", "artist", "playlist", "sho
 
 #[derive(Debug)]
 pub struct SearchManager<'a> {
-    api_manager: &'a mut ApiProxy,
+    api_manager: &'a ApiProxy,
 }
 
 impl<'a> SearchManager<'a> {
-    pub fn new(api_manager: &'a mut ApiProxy) -> Self {
+    pub fn new(api_manager: &'a ApiProxy) -> Self {
         return SearchManager { api_manager };
     }
 
