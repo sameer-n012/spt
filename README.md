@@ -1,11 +1,22 @@
-# spt: Spotify Terminal Application
+<div align="center">
 
-#### Sameer Narendran
+<img src="docs/images/banner.svg" alt="spt: tracks run as colored threads through the steps list, filter, sort and head" width="100%">
 
-#### 2024-10-25
+<h1>spt: Spotify Terminal Application</h1>
+
+[![Version](https://img.shields.io/github/v/release/sameer-n012/spt?label=version&color=1769d8)](https://github.com/sameer-n012/spt/releases/latest)
+[![Release](https://github.com/sameer-n012/spt/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/sameer-n012/spt/actions/workflows/release.yml)
+[![Tests](https://github.com/sameer-n012/spt/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/sameer-n012/spt/actions/workflows/test.yml)
+
+[Install](#install) · [Configure](#configure) · [Run](#run) · [Desktop app](#desktop-app) · [Syntax](#syntax) · [Commands](#commands) · [Development](#development)
+
+<sub>Sameer Narendran · started 2024-10-25</sub>
+
+</div>
 
 `spt` controls Spotify from the terminal and works on lists of tracks: play, queue, search,
-sort, filter, shuffle, compare and edit playlists, combined in pipelines such as
+sort, filter, shuffle, compare and edit playlists, combined in pipelines. This one queues the 5
+tracks of playlist A that are most like playlist B:
 
 ```
 list spotify:playlist:A > closest spotify:playlist:B > head -n 5 > queue_add
@@ -22,8 +33,10 @@ It has these programs:
 
 ## Requirements
 
-- A **Spotify Premium** account. Playback control needs Premium, and since February 2026 the
-  owner of a Spotify app also needs Premium for the app to work.
+> [!IMPORTANT]
+> You need a **Spotify Premium** account. Playback control needs Premium, and since February 2026
+> the owner of a Spotify app also needs Premium for the app to work.
+
 - A Spotify app of your own (free), in Development Mode:
   1. Open <https://developer.spotify.com/dashboard> and create an app.
   2. Add the redirect URI `http://127.0.0.1:8080/auth/cb` (it must equal
@@ -41,15 +54,15 @@ Each [GitHub release](../../releases) has one archive per variant and platform:
 
 | Variant | Contents |
 |---|---|
-| `full-cli` | `spt` + `spt-server` |
+| `full-cli-gui` | `spt`, `spt-server` and the desktop app: `spt.app` on macOS, `spt-gui` on Linux |
 | `client-cli` | `spt` only (for a machine that uses a server elsewhere) |
-| `full-cli-gui`, `client-cli-gui` | the same and the desktop app: `spt.app` on macOS, `spt-gui` on Linux |
 
-Platforms: `aarch64-apple-darwin` (Apple Silicon Mac), `x86_64-apple-darwin` (Intel Mac),
-`x86_64-unknown-linux-gnu` (Linux). Unpack it, then set up `.env` (see Configure).
+Platforms: `aarch64-apple-darwin` (Apple Silicon Mac) and `x86_64-unknown-linux-gnu` (Linux).
+Unpack it, then set up `.env` (see Configure). On an Intel Mac, build from source instead.
 
-The binaries are not signed. On macOS, allow them once with
-`xattr -dr com.apple.quarantine .` in the unpacked directory.
+> [!NOTE]
+> The binaries are not signed. On macOS, allow them once with
+> `xattr -dr com.apple.quarantine .` in the unpacked directory.
 
 ### From source
 
@@ -272,8 +285,9 @@ Keys for `sort` and `filter`: `name`, `artist`, `album`, `release_date`, `added_
 numbers take `120`, `90..120`, `50..` or `..120`. Items without a value sort last and never
 match.
 
-Audio features (tempo, energy, …) come from [ReccoBeats](https://reccobeats.com), because
-Spotify no longer gives them to new apps. About a quarter of tracks have none.
+> [!NOTE]
+> Audio features (tempo, energy, …) come from [ReccoBeats](https://reccobeats.com), because
+> Spotify no longer gives them to new apps. About a quarter of tracks have none.
 
 **Similarity**
 

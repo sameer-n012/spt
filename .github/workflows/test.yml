@@ -1,0 +1,39 @@
+# The quality gates. Runs on each push to main and each pull request (the "tests" badge in the
+# README shows main), and as the first step of a release.
+
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call: # release.yml
+
+permissions:
+  contents: read
+
+env:
+  # same toolchain as local development and release.yml, so new clippy lints can't break it
+  RUST_TOOLCHAIN: "1.101.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+      - name: Install the libraries that Tauri needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev
+      - uses: Swatinem/rust-cache@v2
+      - run: bash scripts/check.sh
